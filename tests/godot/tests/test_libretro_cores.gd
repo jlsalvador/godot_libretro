@@ -19,6 +19,9 @@ func _run_test() -> void:
 
 	var session := LibretroSession.new()
 	session.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	# The ordering assertions below read the frontend's answers, so the trace
+	# is on for this session's whole lifetime.
+	session.set_environment_trace(true)
 	if not session.load_core(ProjectSettings.globalize_path(core_path)):
 		push_error("dummy: failed to load: %s" % session.get_last_error())
 		quit(1)
@@ -49,6 +52,78 @@ func _run_test() -> void:
 			break
 	if not hw_render_accepted:
 		failures.append("dummy: the frontend must accept SET_HW_RENDER asked before the negotiation interface")
+
+	# The Vulkan device must be built after retro_load_game returned. The dummy
+	# logs when its load returns, when the device factory is called and when
+	# context_reset runs, so their order pins the frontend's decision: a core
+	# that probes its own backend during the load (dolphin creates a temporary
+	# instance and unloads its Vulkan table) would otherwise reach
+	# context_reset with null entry points.
+	var lines: PackedStringArray = session.get_core_log_lines()
+	var load_index := _line_index(lines, "dummy: load returning")
+	var create_index := _line_index(lines, "dummy: create_device")
+	var reset_index := _line_index(lines, "dummy: context reset")
+	if load_index < 0 or reset_index < 0:
+		failures.append("dummy hw render: missing ordering markers (load=%d reset=%d)" % [load_index, reset_index])
+	else:
+		if not (load_index < reset_index):
+			failures.append("dummy hw render: context_reset ran before retro_load_game returned (load=%d reset=%d)" % [load_index, reset_index])
+		# The device factory only runs where the host has a Vulkan driver, so
+		# its ordering and surface are asserted when it ran.
+		if create_index >= 0:
+			if not (load_index < create_index and create_index < reset_index):
+				failures.append("dummy hw render: expected load < device < reset, got load=%d device=%d reset=%d" % [load_index, create_index, reset_index])
+			if lines[create_index].find("during_load=0") < 0:
+				failures.append("dummy hw render: the device factory ran inside retro_load_game: %s" % lines[create_index])
+			# The surface itself needs VK_EXT_headless_surface, which the
+			# harness host may not expose: the Frame log is where its
+			# presence is checked ("device ready with a headless surface").
+	var trace: PackedStringArray = session.get_environment_trace_lines()
+	if _line_with_ending(trace, "SET_HW_RENDER ", " -> true") < 0:
+		failures.append("dummy hw render: SET_HW_RENDER was not traced as accepted")
+	if _line_with_ending(trace, "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE ", " -> true") < 0:
+		failures.append("dummy hw render: the negotiation interface was not traced as accepted")
+
+	# Libretro's default port device is a standard gamepad, and a core such as
+	# dolphin leaves the port disconnected until the frontend announces it.
+	for port in range(4):
+		if _line_index(lines, "dummy: port %d device 1" % port) < 0:
+			failures.append("dummy input: the frontend did not set the default gamepad on port %d" % port)
+
+	# A core can call the frontend from a thread it created (dolphin pushes
+	# its audio and its log there). The thread-local session is unset on that
+	# thread, so the frontend has to attribute the call to the session whose
+	# core made it, or the audio and the log are dropped.
+	var audio_thread_path := ProjectSettings.globalize_path("res://build/audio_thread.dmy")
+	var audio_thread_file := FileAccess.open(audio_thread_path, FileAccess.WRITE)
+	if audio_thread_file == null:
+		failures.append("dummy audio thread: could not create the ROM")
+	else:
+		audio_thread_file.store_string("audio-thread rom")
+		audio_thread_file.close()
+		var worker_session := LibretroSession.new()
+		worker_session.set_save_directory(ProjectSettings.globalize_path("res://build/audio_thread_saves"))
+		if not worker_session.load_core(ProjectSettings.globalize_path(core_path)):
+			failures.append("dummy audio thread: failed to load: %s" % worker_session.get_last_error())
+		elif not worker_session.load_game(audio_thread_path):
+			failures.append("dummy audio thread: failed to load ROM: %s" % worker_session.get_last_error())
+		else:
+			for _worker_frame in range(10):
+				worker_session.run_frame()
+			# The worker pushes from its own thread every 10 ms; each run_frame
+			# clears the buffer, so let it fill after the last one.
+			OS.delay_msec(50)
+			var worker_audio: PackedVector2Array = worker_session.get_audio_buffer()
+			if worker_audio.is_empty():
+				failures.append("dummy audio thread: no audio reached the frontend from the core's thread")
+			var worker_log_seen := false
+			for line in worker_session.get_core_log_lines():
+				if line.begins_with("dummy: audio from worker thread"):
+					worker_log_seen = true
+					break
+			if not worker_log_seen:
+				failures.append("dummy audio thread: the core's thread log was dropped")
+		worker_session.stop()
 
 	var start_time := Time.get_ticks_usec()
 	var video_frames := 0
@@ -193,6 +268,22 @@ func _run_test() -> void:
 		for failure in failures:
 			push_error(failure)
 		quit(1)
+
+
+# Index of the first line that starts with prefix, or -1.
+func _line_index(lines: PackedStringArray, prefix: String) -> int:
+	for index in range(lines.size()):
+		if lines[index].begins_with(prefix):
+			return index
+	return -1
+
+
+# Index of the first line that starts with prefix and ends with suffix, or -1.
+func _line_with_ending(lines: PackedStringArray, prefix: String, suffix: String) -> int:
+	for index in range(lines.size()):
+		if lines[index].begins_with(prefix) and lines[index].ends_with(suffix):
+			return index
+	return -1
 
 
 # The fixture is a test stand-in for a BIOS file: the dummy only stats it.

@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <elf.h>
 #if defined(__GLIBC__)
 #include <link.h>
 #endif
@@ -39,7 +41,6 @@ public:
 // handful of loads; namespaces are therefore reused once their session ends (a
 // second concurrent session of the same core still gets a fresh namespace for
 // isolation).
-//
 // The cache is deliberately never destroyed: the cached namespaces outlive
 // static teardown, and a session can be destroyed after other static objects
 // are gone. The mutex covers every session, so two sessions loading or
@@ -52,6 +53,45 @@ struct NamespaceCache {
 NamespaceCache &namespace_cache() {
 	static NamespaceCache *cache = new NamespaceCache();
 	return *cache;
+}
+
+// A core can call the frontend from threads it created itself (dolphin pushes
+// audio and its log from its emulation thread), where the thread-local session
+// is unset. Each session registers the address range of its core image, so a
+// callback is attributed to the session whose core made the call even without
+// the thread-local scope.
+struct CallbackSession {
+	LibretroSession *session;
+	uintptr_t begin;
+	uintptr_t end;
+};
+
+struct CallbackRegistry {
+	std::mutex mutex;
+	std::vector<CallbackSession> sessions;
+};
+
+CallbackRegistry &callback_registry() {
+	static CallbackRegistry *registry = new CallbackRegistry();
+	return *registry;
+}
+
+LibretroSession *session_for_callback(void *p_return_address) {
+	if (active_session) {
+		return active_session;
+	}
+	if (!p_return_address) {
+		return nullptr;
+	}
+	CallbackRegistry &registry = callback_registry();
+	std::lock_guard<std::mutex> lock(registry.mutex);
+	const uintptr_t address = reinterpret_cast<uintptr_t>(p_return_address);
+	for (const CallbackSession &entry : registry.sessions) {
+		if (entry.begin != 0 && address >= entry.begin && address < entry.end) {
+			return entry.session;
+		}
+	}
+	return nullptr;
 }
 
 template <typename Function>
@@ -82,6 +122,9 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_system_directory", "path"), &LibretroSession::set_system_directory);
 	ClassDB::bind_method(D_METHOD("get_system_directory"), &LibretroSession::get_system_directory);
 	ClassDB::bind_method(D_METHOD("get_core_log_lines"), &LibretroSession::get_core_log_lines);
+	ClassDB::bind_method(D_METHOD("set_environment_trace", "enabled"), &LibretroSession::set_environment_trace);
+	ClassDB::bind_method(D_METHOD("is_environment_trace_enabled"), &LibretroSession::is_environment_trace_enabled);
+	ClassDB::bind_method(D_METHOD("get_environment_trace_lines"), &LibretroSession::get_environment_trace_lines);
 	ClassDB::bind_method(D_METHOD("load_game", "path"), &LibretroSession::load_game);
 	ClassDB::bind_method(D_METHOD("run_frame"), &LibretroSession::run_frame);
 	ClassDB::bind_method(D_METHOD("stop"), &LibretroSession::stop);
@@ -117,6 +160,7 @@ LibretroSession::~LibretroSession() {
 }
 
 void LibretroSession::_release_namespace() {
+	_unregister_callbacks();
 	if (core_handle && !core_path_key.empty()) {
 		NamespaceCache &cache = namespace_cache();
 		std::lock_guard<std::mutex> lock(cache.mutex);
@@ -124,6 +168,40 @@ void LibretroSession::_release_namespace() {
 	}
 	core_handle = nullptr;
 	core_path_key.clear();
+}
+
+void LibretroSession::_register_callbacks() {
+	uintptr_t begin = 0;
+	uintptr_t end = 0;
+#if defined(__GLIBC__)
+	struct link_map *map = nullptr;
+	if (core_handle && dlinfo(core_handle, RTLD_DI_LINKMAP, &map) == 0 && map) {
+		begin = reinterpret_cast<uintptr_t>(map->l_addr);
+		const ElfW(Ehdr) *header = reinterpret_cast<const ElfW(Ehdr) *>(begin);
+		if (begin != 0 && std::memcmp(header->e_ident, ELFMAG, SELFMAG) == 0) {
+			const ElfW(Phdr) *segments = reinterpret_cast<const ElfW(Phdr) *>(begin + header->e_phoff);
+			uintptr_t size = 0;
+			for (ElfW(Half) index = 0; index < header->e_phnum; index++) {
+				if (segments[index].p_type == PT_LOAD) {
+					size = std::max<uintptr_t>(size, segments[index].p_vaddr + segments[index].p_memsz);
+				}
+			}
+			end = begin + size;
+		}
+	}
+#endif
+	CallbackRegistry &registry = callback_registry();
+	std::lock_guard<std::mutex> lock(registry.mutex);
+	registry.sessions.push_back({ this, begin, end });
+}
+
+void LibretroSession::_unregister_callbacks() {
+	CallbackRegistry &registry = callback_registry();
+	std::lock_guard<std::mutex> lock(registry.mutex);
+	registry.sessions.erase(
+			std::remove_if(registry.sessions.begin(), registry.sessions.end(),
+					[this](const CallbackSession &entry) { return entry.session == this; }),
+			registry.sessions.end());
 }
 
 bool LibretroSession::_resolve_symbols() {
@@ -210,6 +288,13 @@ bool LibretroSession::_configure_directories() {
 bool LibretroSession::load_core(const String &p_path) {
 	stop();
 	last_error.clear();
+	// The trace is a debugging aid, so an environment variable enables it for
+	// every core the session loads: the headset has no project settings to
+	// toggle and the log is the only channel there.
+	const char *trace_env = std::getenv("GODOT_LIBRETRO_TRACE_ENV");
+	if (trace_env && *trace_env && std::strcmp(trace_env, "0") != 0) {
+		environment_trace = true;
+	}
 	// A core is a real shared object: a res:// or user:// path is resolved
 	// once, here, and the same filesystem path is used everywhere after.
 	const String core_path = ProjectSettings::get_singleton()->globalize_path(p_path).simplify_path();
@@ -223,6 +308,7 @@ bool LibretroSession::load_core(const String &p_path) {
 		return false;
 	}
 	core_path_key = key;
+	_register_callbacks();
 	if (!_resolve_symbols()) {
 		stop();
 		return false;
@@ -298,7 +384,25 @@ String LibretroSession::get_system_directory() const {
 
 PackedStringArray LibretroSession::get_core_log_lines() const {
 	PackedStringArray lines;
+	std::lock_guard<std::mutex> lock(log_mutex);
 	for (const std::string &line : core_log_lines) {
+		lines.append(String(line.c_str()));
+	}
+	return lines;
+}
+
+void LibretroSession::set_environment_trace(bool p_enabled) {
+	environment_trace = p_enabled;
+}
+
+bool LibretroSession::is_environment_trace_enabled() const {
+	return environment_trace;
+}
+
+PackedStringArray LibretroSession::get_environment_trace_lines() const {
+	PackedStringArray lines;
+	std::lock_guard<std::mutex> lock(log_mutex);
+	for (const std::string &line : env_trace_lines) {
 		lines.append(String(line.c_str()));
 	}
 	return lines;
@@ -313,11 +417,12 @@ bool LibretroSession::load_game(const String &p_path) {
 	if (game_loaded) {
 		_save_save_ram();
 		ActiveSessionScope active_scope(this);
-		// A hardware context belongs to the game being replaced: destroy it
-		// before unloading, like stop() does.
-		_stop_hw_render();
+		// The core stops its emulation threads in retro_unload_game; the
+		// hardware context (and the Vulkan device behind it) must be
+		// destroyed afterwards, never while those threads still run.
 		core_unload_game();
 		game_loaded = false;
+		_stop_hw_render();
 	}
 
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
@@ -362,6 +467,16 @@ bool LibretroSession::load_game(const String &p_path) {
 			return false;
 		}
 		game_loaded = true;
+		// Libretro's default port device is a standard gamepad. Cores such as
+		// dolphin leave every port disconnected until the frontend says
+		// otherwise, so the caller is not the only one that has to know:
+		// apply the default here and let set_controller_port_device() change
+		// a port afterwards (the PCSX ReARMed analog pad, for example).
+		if (controller_port_device) {
+			for (unsigned port = 0; port < MAX_PLAYERS; port++) {
+				controller_port_device(port, RETRO_DEVICE_JOYPAD);
+			}
+		}
 		_start_hw_render();
 	}
 	save_ram_path = String(save_directory_core.c_str()).path_join(p_path.get_file().get_basename() + ".srm").utf8().get_data();
@@ -401,16 +516,19 @@ void LibretroSession::run_frame() {
 }
 
 void LibretroSession::stop() {
+	if (game_loaded && core_unload_game) {
+		_save_save_ram();
+		ActiveSessionScope active_scope(this);
+		// Unload the game first: retro_unload_game stops the core's emulation
+		// threads, and destroying the hardware context (or the Vulkan device
+		// under them) before that leaves them using freed resources.
+		core_unload_game();
+	}
+	game_loaded = false;
 	{
 		ActiveSessionScope active_scope(this);
 		_stop_hw_render();
 	}
-	if (game_loaded && core_unload_game) {
-		_save_save_ram();
-		ActiveSessionScope active_scope(this);
-		core_unload_game();
-	}
-	game_loaded = false;
 	if (core_initialized && deinit_core) {
 		ActiveSessionScope active_scope(this);
 		deinit_core();
@@ -440,7 +558,14 @@ void LibretroSession::stop() {
 	core_option_value.clear();
 	core_options_dirty = false;
 	serialization_quirks = 0;
-	core_log_lines.clear();
+	{
+		std::lock_guard<std::mutex> lock(log_mutex);
+		core_log_lines.clear();
+		env_trace_lines.clear();
+	}
+	audio_trace_frames = 0;
+	audio_trace_batches = 0;
+	audio_trace_nonzero = false;
 	core_name.clear();
 	core_version.clear();
 	core_extensions.clear();
@@ -469,10 +594,31 @@ void LibretroSession::_start_hw_render() {
 	if (!hw_render_requested) {
 		return;
 	}
-	// The device exists by now: created either when the core asked for
-	// hardware rendering (it had negotiated already) or when it handed over
-	// its negotiation interface right after. The core defers graphics init
-	// to this point.
+	// The device is built here, not while the core is inside
+	// retro_load_game: cores such as dolphin probe their own graphics
+	// backend during the load (they create a temporary instance) and unload
+	// their Vulkan function table when the probe ends, which leaves the
+	// device's cached entry points null before context_reset uses them.
+	// Building it after the load returned keeps that table valid.
+	if (has_hw_negotiation) {
+		std::string error;
+		if (!vulkan_context.ensure_device(&hw_negotiation, error)) {
+			// context_reset still runs: the core asks for the interface
+			// there and reports what it can do without one, instead of the
+			// frontend turning a device failure into a load failure (which
+			// is what happened before this deferral).
+			if (environment_trace) {
+				_trace_line("device creation failed: " + error);
+			}
+		} else if (environment_trace) {
+			// The surface tells whether a core that presents through a
+			// swapchain can create one; without it that core renders headless.
+			_trace_line(vulkan_context.has_surface() ? "device ready with a headless surface" : "device ready without a surface");
+		}
+	}
+	if (environment_trace) {
+		_trace_line("context_reset");
+	}
 	hw_context_started = true;
 	if (hw_render_request.context_reset) {
 		hw_render_request.context_reset();
@@ -784,15 +930,123 @@ bool LibretroSession::is_core_loaded() const { return core_initialized; }
 bool LibretroSession::is_game_loaded() const { return game_loaded; }
 
 bool LibretroSession::_set_rumble_state(unsigned p_port, retro_rumble_effect p_effect, uint16_t p_strength) {
-	if (active_session == nullptr || p_port >= MAX_PLAYERS || (p_effect != RETRO_RUMBLE_STRONG && p_effect != RETRO_RUMBLE_WEAK)) {
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (session == nullptr || p_port >= MAX_PLAYERS || (p_effect != RETRO_RUMBLE_STRONG && p_effect != RETRO_RUMBLE_WEAK)) {
 		return false;
 	}
-	std::lock_guard<std::mutex> lock(active_session->rumble_mutex);
-	active_session->port_rumble[p_port][p_effect == RETRO_RUMBLE_STRONG ? 0 : 1] = static_cast<float>(p_strength) / 65535.0f;
+	std::lock_guard<std::mutex> lock(session->rumble_mutex);
+	session->port_rumble[p_port][p_effect == RETRO_RUMBLE_STRONG ? 0 : 1] = static_cast<float>(p_strength) / 65535.0f;
 	return true;
 }
 
+// Names the environment commands the trace logs. Unknown ids stay in hex, so
+// a command this build does not handle is still identifiable.
+static const char *environment_command_name(unsigned p_command) {
+	switch (p_command) {
+		case RETRO_ENVIRONMENT_SET_ROTATION: return "SET_ROTATION";
+		case RETRO_ENVIRONMENT_GET_OVERSCAN: return "GET_OVERSCAN";
+		case RETRO_ENVIRONMENT_GET_CAN_DUPE: return "GET_CAN_DUPE";
+		case RETRO_ENVIRONMENT_SET_MESSAGE: return "SET_MESSAGE";
+		case RETRO_ENVIRONMENT_SHUTDOWN: return "SHUTDOWN";
+		case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL: return "SET_PERFORMANCE_LEVEL";
+		case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: return "GET_SYSTEM_DIRECTORY";
+		case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return "SET_PIXEL_FORMAT";
+		case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: return "SET_INPUT_DESCRIPTORS";
+		case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: return "SET_KEYBOARD_CALLBACK";
+		case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: return "SET_DISK_CONTROL_INTERFACE";
+		case RETRO_ENVIRONMENT_SET_HW_RENDER: return "SET_HW_RENDER";
+		case RETRO_ENVIRONMENT_GET_VARIABLE: return "GET_VARIABLE";
+		case RETRO_ENVIRONMENT_SET_VARIABLES: return "SET_VARIABLES";
+		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: return "GET_VARIABLE_UPDATE";
+		case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME: return "SET_SUPPORT_NO_GAME";
+		case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH: return "GET_LIBRETRO_PATH";
+		case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK: return "SET_FRAME_TIME_CALLBACK";
+		case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK: return "SET_AUDIO_CALLBACK";
+		case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE: return "GET_RUMBLE_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE: return "GET_SENSOR_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE: return "GET_CAMERA_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: return "GET_LOG_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_PERF_INTERFACE: return "GET_PERF_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_LOCATION_INTERFACE: return "GET_LOCATION_INTERFACE";
+		case RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY: return "GET_CORE_ASSETS_DIRECTORY";
+		case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: return "GET_SAVE_DIRECTORY";
+		case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: return "SET_SYSTEM_AV_INFO";
+		case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: return "SET_CONTROLLER_INFO";
+		case RETRO_ENVIRONMENT_SET_MEMORY_MAPS: return "SET_MEMORY_MAPS";
+		case RETRO_ENVIRONMENT_SET_GEOMETRY: return "SET_GEOMETRY";
+		case RETRO_ENVIRONMENT_GET_USERNAME: return "GET_USERNAME";
+		case RETRO_ENVIRONMENT_GET_LANGUAGE: return "GET_LANGUAGE";
+		case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE: return "GET_HW_RENDER_INTERFACE";
+		case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE: return "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE";
+		case RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS: return "SET_SERIALIZATION_QUIRKS";
+		case RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS_2: return "SET_SERIALIZATION_QUIRKS_2";
+		case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT: return "GET_SAVESTATE_CONTEXT";
+		case RETRO_ENVIRONMENT_GET_JIT_CAPABLE: return "GET_JIT_CAPABLE";
+		case RETRO_ENVIRONMENT_GET_DEVICE_POWER: return "GET_DEVICE_POWER";
+		default: return nullptr;
+	}
+}
+
 bool LibretroSession::_environment_callback(unsigned p_command, void *p_data) {
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	// The core may ask from its own thread: scope the session around the
+	// answer too, so nested calls resolve to the same core.
+	ActiveSessionScope active_scope(session);
+	const bool result = _environment_callback_impl(p_command, p_data);
+	if (session && session->environment_trace) {
+		session->_trace_environment(p_command, p_data, result);
+	}
+	return result;
+}
+
+void LibretroSession::_trace_line(const std::string &p_line) {
+	std::lock_guard<std::mutex> lock(log_mutex);
+	env_trace_lines.push_back(p_line);
+	while (env_trace_lines.size() > ENV_TRACE_LINES_MAX) {
+		env_trace_lines.pop_front();
+	}
+	fprintf(stderr, "Frontend [env] %s\n", p_line.c_str());
+}
+
+void LibretroSession::_trace_environment(unsigned p_command, void *p_data, bool p_result) {
+	char detail[192];
+	char command[48];
+	if (const char *name = environment_command_name(p_command)) {
+		snprintf(command, sizeof(command), "%s", name);
+	} else {
+		snprintf(command, sizeof(command), "0x%04X", p_command);
+	}
+	std::string line = command;
+	switch (p_command) {
+		case RETRO_ENVIRONMENT_SET_HW_RENDER:
+			if (p_data) {
+				const auto *request = static_cast<const retro_hw_render_callback *>(p_data);
+				snprintf(detail, sizeof(detail), " context=%u version=%u.%u",
+						static_cast<unsigned>(request->context_type),
+						static_cast<unsigned>(request->version_major),
+						static_cast<unsigned>(request->version_minor));
+				line += detail;
+			}
+			break;
+		case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+			if (p_data) {
+				const auto *negotiation =
+						static_cast<const retro_hw_render_context_negotiation_interface_vulkan *>(p_data);
+				snprintf(detail, sizeof(detail), " type=%u version=%u create_device=%d",
+						static_cast<unsigned>(negotiation->interface_type),
+						static_cast<unsigned>(negotiation->interface_version),
+						negotiation->create_device ? 1 : 0);
+				line += detail;
+			}
+			break;
+		default:
+			break;
+	}
+	line += p_result ? " -> true" : " -> false";
+	_trace_line(line);
+}
+
+bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_data) {
 	if (!active_session) {
 		return false;
 	}
@@ -908,15 +1162,22 @@ bool LibretroSession::_environment_callback(unsigned p_command, void *p_data) {
 			// Cores order these two calls differently: some negotiate the
 			// device first, some (mupen64plus_next) ask for hardware
 			// rendering and only then hand over their negotiation
-			// interface. Answer the request here and build the device as
-			// soon as the negotiation is known, either now or in the
-			// negotiation handler below; refusing because the order is not
-			// the one we expected made every Vulkan core look unsupported.
+			// interface. Both are only recorded here; the device is built
+			// once in _start_hw_render(), after retro_load_game returned,
+			// because a core can unload its Vulkan function table while
+			// probing its backend during the load (see _start_hw_render).
 			if (!active_session->has_hw_negotiation) {
+				// Request-first: the core decides before it hands the
+				// negotiation over, so the answer is the acceptance made
+				// before the device exists, as it always was.
 				return true;
 			}
+			// Negotiation-first: answer with what the frontend can actually
+			// provide, without building the device. A core that gets false
+			// falls back to software instead of being stranded without a
+			// context, and the probed instance is reused for the real device.
 			std::string error;
-			if (!active_session->vulkan_context.ensure_device(&active_session->hw_negotiation, error)) {
+			if (!active_session->vulkan_context.ensure_capable_device(&active_session->hw_negotiation, error)) {
 				active_session->vulkan_context.shutdown();
 				active_session->hw_render_requested = false;
 				return false;
@@ -930,15 +1191,8 @@ bool LibretroSession::_environment_callback(unsigned p_command, void *p_data) {
 			active_session->hw_negotiation =
 					*static_cast<const retro_hw_render_context_negotiation_interface_vulkan *>(p_data);
 			active_session->has_hw_negotiation = true;
-			// A core that asked for hardware rendering before offering the
-			// interface has its device built here, once.
-			if (active_session->hw_render_requested && !active_session->vulkan_context.has_device()) {
-				std::string error;
-				if (!active_session->vulkan_context.ensure_device(&active_session->hw_negotiation, error)) {
-					active_session->vulkan_context.shutdown();
-					return false;
-				}
-			}
+			// Recorded only: the device is built in _start_hw_render(), once
+			// retro_load_game has returned (see the SET_HW_RENDER case).
 			return true;
 		}
 		case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE: {
@@ -984,19 +1238,21 @@ void LibretroSession::_log_callback(retro_log_level p_level, const char *p_forma
 	if (!p_format) {
 		return;
 	}
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
 	char buffer[1024];
 	va_list args;
 	va_start(args, p_format);
 	vsnprintf(buffer, sizeof(buffer), p_format, args);
 	va_end(args);
-	if (active_session) {
+	if (session) {
 		std::string line = buffer;
 		while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
 			line.pop_back();
 		}
-		active_session->core_log_lines.push_back(line);
-		while (active_session->core_log_lines.size() > CORE_LOG_LINES_MAX) {
-			active_session->core_log_lines.pop_front();
+		std::lock_guard<std::mutex> lock(session->log_mutex);
+		session->core_log_lines.push_back(line);
+		while (session->core_log_lines.size() > CORE_LOG_LINES_MAX) {
+			session->core_log_lines.pop_front();
 		}
 	}
 	const char *prefix = "Libretro";
@@ -1020,14 +1276,15 @@ void LibretroSession::_log_callback(retro_log_level p_level, const char *p_forma
 }
 
 void LibretroSession::_video_refresh_callback(const void *p_data, unsigned p_width, unsigned p_height, size_t p_pitch) {
-	if (!active_session) {
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (!session) {
 		return;
 	}
 	if (p_data == RETRO_HW_FRAME_BUFFER_VALID) {
-		active_session->_receive_hw_video(p_width, p_height);
+		session->_receive_hw_video(p_width, p_height);
 		return;
 	}
-	active_session->_receive_video(p_data, p_width, p_height, p_pitch);
+	session->_receive_video(p_data, p_width, p_height, p_pitch);
 }
 
 void LibretroSession::_receive_hw_video(unsigned p_width, unsigned p_height) {
@@ -1035,18 +1292,26 @@ void LibretroSession::_receive_hw_video(unsigned p_width, unsigned p_height) {
 		return;
 	}
 	std::string error;
+	bool presented = false;
 	{
 		std::lock_guard<std::mutex> lock(output_mutex);
 		if (vulkan_context.readback_frame(p_width, p_height, video_rgba, error)) {
 			video_width = p_width;
 			video_height = p_height;
 			video_frames_received++;
+			presented = video_frames_received == 1;
 		}
 		// Otherwise the previous frame stays on screen (dupe behavior).
+	}
+	if (presented && environment_trace) {
+		char line[96];
+		snprintf(line, sizeof(line), "first hardware frame %ux%u", p_width, p_height);
+		_trace_line(line);
 	}
 	if (!error.empty() && error != hw_readback_error) {
 		// Report a readback failure once: a broken core would flood the log.
 		hw_readback_error = error;
+		std::lock_guard<std::mutex> lock(log_mutex);
 		core_log_lines.push_back("Vulkan readback: " + error);
 		while (core_log_lines.size() > CORE_LOG_LINES_MAX) {
 			core_log_lines.pop_front();
@@ -1055,14 +1320,16 @@ void LibretroSession::_receive_hw_video(unsigned p_width, unsigned p_height) {
 }
 
 void LibretroSession::_audio_sample_callback(int16_t p_left, int16_t p_right) {
-	if (active_session) {
-		active_session->_receive_audio(p_left, p_right);
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (session) {
+		session->_receive_audio(p_left, p_right);
 	}
 }
 
 size_t LibretroSession::_audio_sample_batch_callback(const int16_t *p_data, size_t p_frames) {
-	if (active_session) {
-		active_session->_receive_audio_batch(p_data, p_frames);
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (session) {
+		session->_receive_audio_batch(p_data, p_frames);
 	}
 	return p_frames;
 }
@@ -1070,10 +1337,11 @@ size_t LibretroSession::_audio_sample_batch_callback(const int16_t *p_data, size
 void LibretroSession::_input_poll_callback() {}
 
 int16_t LibretroSession::_input_state_callback(unsigned p_port, unsigned p_device, unsigned p_index, unsigned p_id) {
-	if (!active_session) {
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (!session) {
 		return 0;
 	}
-	return active_session->_read_input(p_port, p_device, p_index, p_id);
+	return session->_read_input(p_port, p_device, p_index, p_id);
 }
 
 void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsigned p_height, size_t p_pitch) {
@@ -1129,6 +1397,29 @@ void LibretroSession::_receive_audio(int16_t p_left, int16_t p_right) {
 
 void LibretroSession::_receive_audio_batch(const int16_t *p_data, size_t p_frames) {
 	if (p_data && p_frames > 0) {
+		if (environment_trace) {
+			// A core can push silence without ever telling the frontend why;
+			// the trace separates "no audio at all" from "silent samples".
+			audio_trace_frames += p_frames;
+			audio_trace_batches++;
+			if (!audio_trace_nonzero) {
+				for (size_t index = 0; index < p_frames * 2; index++) {
+					if (p_data[index] != 0) {
+						audio_trace_nonzero = true;
+						break;
+					}
+				}
+			}
+			if (audio_trace_batches >= 60) {
+				char line[128];
+				snprintf(line, sizeof(line), "audio: %zu frames in %u batches, nonzero=%d",
+						audio_trace_frames, audio_trace_batches, audio_trace_nonzero ? 1 : 0);
+				_trace_line(line);
+				audio_trace_frames = 0;
+				audio_trace_batches = 0;
+				audio_trace_nonzero = false;
+			}
+		}
 		std::lock_guard<std::mutex> lock(output_mutex);
 		audio_samples.insert(audio_samples.end(), p_data, p_data + p_frames * 2);
 	}

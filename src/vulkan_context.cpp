@@ -47,9 +47,41 @@ bool VulkanContext::create_frontend_instance(const retro_hw_render_context_negot
 			app_info = *core_app;
 		}
 	}
+	// A windowless surface (VK_EXT_headless_surface) is what lets a core that
+	// presents through a swapchain create one: the frontend has no window of
+	// its own to hand over, and a core that presents offscreen simply ignores
+	// the surface. Both extensions are optional, so a loader without them
+	// keeps working for those cores.
+	bool headless_surface_supported = false;
+	auto vkEnumerateInstanceExtensionProperties =
+			reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+					vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"));
+	if (vkEnumerateInstanceExtensionProperties) {
+		uint32_t available_count = 0;
+		if (vkEnumerateInstanceExtensionProperties(nullptr, &available_count, nullptr) == VK_SUCCESS &&
+				available_count > 0) {
+			std::vector<VkExtensionProperties> available(available_count);
+			vkEnumerateInstanceExtensionProperties(nullptr, &available_count, available.data());
+			bool has_surface = false;
+			for (const VkExtensionProperties &extension : available) {
+				if (std::strcmp(extension.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0) {
+					has_surface = true;
+				}
+				if (std::strcmp(extension.extensionName, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0) {
+					headless_surface_supported = true;
+				}
+			}
+			headless_surface_supported = headless_surface_supported && has_surface;
+		}
+	}
+	const char *extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
 	VkInstanceCreateInfo create_info = {};
 	create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	create_info.pApplicationInfo = &app_info;
+	if (headless_surface_supported) {
+		create_info.enabledExtensionCount = 2;
+		create_info.ppEnabledExtensionNames = extensions;
+	}
 	if (vkCreateInstance(&create_info, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
 		r_error = "vkCreateInstance failed.";
 		instance = VK_NULL_HANDLE;
@@ -69,6 +101,19 @@ bool VulkanContext::create_frontend_instance(const retro_hw_render_context_negot
 	LOAD_INSTANCE_FN(GetPhysicalDeviceMemoryProperties);
 	LOAD_INSTANCE_FN(GetDeviceProcAddr);
 #undef LOAD_INSTANCE_FN
+	if (headless_surface_supported) {
+		pfnCreateHeadlessSurfaceEXT = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
+				vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
+		pfnDestroySurfaceKHR = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+				vkGetInstanceProcAddr(instance, "vkDestroySurfaceKHR"));
+		if (pfnCreateHeadlessSurfaceEXT && pfnDestroySurfaceKHR) {
+			VkHeadlessSurfaceCreateInfoEXT surface_info = {};
+			surface_info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+			if (pfnCreateHeadlessSurfaceEXT(instance, &surface_info, nullptr, &surface) != VK_SUCCESS) {
+				surface = VK_NULL_HANDLE;
+			}
+		}
+	}
 	return true;
 }
 
@@ -222,13 +267,9 @@ bool VulkanContext::ensure_staging(VkDeviceSize size, std::string &r_error) {
 	return true;
 }
 
-bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error) {
-	if (has_device()) {
+bool VulkanContext::ensure_capable_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error) {
+	if (selected_gpu != VK_NULL_HANDLE) {
 		return true;
-	}
-	if (!negotiation || !negotiation->create_device) {
-		r_error = "Core offers no Vulkan device negotiation.";
-		return false;
 	}
 	if (!load_global_entry_points(r_error)) {
 		return false;
@@ -239,7 +280,10 @@ bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_inte
 	}
 	// Pick a physical device with graphics+compute queues ourselves: the
 	// core's device factory does not handle a null GPU. Ownership of the
-	// created logical device stays with us (the frontend).
+	// created logical device stays with us (the frontend). This half never
+	// calls into the core, so it can answer "can this frontend provide a
+	// device" before the core's own factory runs, and the instance it leaves
+	// open is reused when the real device is built.
 	uint32_t gpu_count = 0;
 	pfnEnumeratePhysicalDevices(instance, &gpu_count, nullptr);
 	if (gpu_count == 0) {
@@ -249,8 +293,7 @@ bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_inte
 	}
 	std::vector<VkPhysicalDevice> gpus(gpu_count);
 	pfnEnumeratePhysicalDevices(instance, &gpu_count, gpus.data());
-	VkPhysicalDevice chosen_gpu = VK_NULL_HANDLE;
-	for (uint32_t i = 0; i < gpu_count && !chosen_gpu; i++) {
+	for (uint32_t i = 0; i < gpu_count && selected_gpu == VK_NULL_HANDLE; i++) {
 		uint32_t family_count = 0;
 		pfnGetPhysicalDeviceQueueFamilyProperties(gpus[i], &family_count, nullptr);
 		std::vector<VkQueueFamilyProperties> families(family_count);
@@ -259,18 +302,33 @@ bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_inte
 			if ((families[f].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
 					(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) &&
 				families[f].queueCount > 0) {
-				chosen_gpu = gpus[i];
+				selected_gpu = gpus[i];
 				break;
 			}
 		}
 	}
-	if (!chosen_gpu) {
-		chosen_gpu = gpus[0];
+	if (selected_gpu == VK_NULL_HANDLE) {
+		selected_gpu = gpus[0];
 	}
+	return true;
+}
+
+bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error) {
+	if (has_device()) {
+		return true;
+	}
+	if (!negotiation || !negotiation->create_device) {
+		r_error = "Core offers no Vulkan device negotiation.";
+		return false;
+	}
+	if (!ensure_capable_device(negotiation, r_error)) {
+		return false;
+	}
+	VkPhysicalDevice chosen_gpu = selected_gpu;
 	frontend_context = {};
 	// Granite dereferences the required-features pointer unconditionally.
 	VkPhysicalDeviceFeatures no_required_features = {};
-	if (!negotiation->create_device(&frontend_context, instance, chosen_gpu, VK_NULL_HANDLE,
+	if (!negotiation->create_device(&frontend_context, instance, chosen_gpu, surface,
 			vkGetInstanceProcAddr, nullptr, 0, nullptr, 0, &no_required_features)) {
 		r_error = "Core failed to create its Vulkan device.";
 		shutdown();
@@ -445,12 +503,17 @@ void VulkanContext::shutdown() {
 		}
 		device = VK_NULL_HANDLE;
 	}
+	if (surface != VK_NULL_HANDLE && pfnDestroySurfaceKHR) {
+		pfnDestroySurfaceKHR(instance, surface, nullptr);
+		surface = VK_NULL_HANDLE;
+	}
 	if (instance != VK_NULL_HANDLE && pfnDestroyInstance) {
 		pfnDestroyInstance(instance, nullptr);
 		instance = VK_NULL_HANDLE;
 	}
 	queue = VK_NULL_HANDLE;
 	physical_gpu = VK_NULL_HANDLE;
+	selected_gpu = VK_NULL_HANDLE;
 	frontend_context = {};
 	std::memset(&hw_interface, 0, sizeof(hw_interface));
 	if (loader_handle) {
@@ -471,6 +534,9 @@ void VulkanContext::shutdown() {
 void VulkanContext::clear_entry_points() {
 	vkGetInstanceProcAddr = nullptr;
 	pfnDestroyInstance = nullptr;
+	pfnCreateHeadlessSurfaceEXT = nullptr;
+	pfnDestroySurfaceKHR = nullptr;
+	surface = VK_NULL_HANDLE;
 	pfnEnumeratePhysicalDevices = nullptr;
 	pfnGetPhysicalDeviceQueueFamilyProperties = nullptr;
 	pfnGetPhysicalDeviceMemoryProperties = nullptr;

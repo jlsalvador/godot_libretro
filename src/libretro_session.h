@@ -137,7 +137,22 @@ class LibretroSession : public RefCounted {
 	// logs through a C varargs callback; the lines are kept for inspection
 	// (a BIOS lookup report, a load error) without a live console.
 	static constexpr size_t CORE_LOG_LINES_MAX = 1024;
+	// Written from the core's thread, read from the caller's.
+	mutable std::mutex log_mutex;
 	std::deque<std::string> core_log_lines;
+	// Opt-in trace of the environment calls the core makes: command, answer
+	// and the payload of the hardware-render negotiation. Kept apart from
+	// core_log_lines so a caller can tell the frontend's answers from the
+	// core's own log. Enabled with set_environment_trace() or, by default,
+	// the GODOT_LIBRETRO_TRACE_ENV environment variable.
+	static constexpr size_t ENV_TRACE_LINES_MAX = 256;
+	std::deque<std::string> env_trace_lines;
+	bool environment_trace = false;
+	// Trace-only audio counters: whether the core pushes samples at all and
+	// whether they carry signal or silence.
+	size_t audio_trace_frames = 0;
+	unsigned audio_trace_batches = 0;
+	bool audio_trace_nonzero = false;
 	// Geometry and frame counter of the last presented frame: atomic scalars
 	// rather than output_mutex, so a caller polling them never waits behind a
 	// frame conversion or a slow Vulkan readback. Each read is coherent on its
@@ -163,6 +178,9 @@ class LibretroSession : public RefCounted {
 	std::string hw_readback_error;
 
 	static bool _environment_callback(unsigned command, void *data);
+	static bool _environment_callback_impl(unsigned command, void *data);
+	void _trace_environment(unsigned command, void *data, bool result);
+	void _trace_line(const std::string &line);
 	static void _log_callback(retro_log_level level, const char *format, ...);
 	static bool _set_rumble_state(unsigned p_port, retro_rumble_effect p_effect, uint16_t p_strength);
 	static void _video_refresh_callback(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -174,6 +192,8 @@ class LibretroSession : public RefCounted {
 	bool _resolve_symbols();
 	void *_acquire_namespace(const std::string &path, std::string &error);
 	void _release_namespace();
+	void _register_callbacks();
+	void _unregister_callbacks();
 	bool _configure_directories();
 	void _store_core_option_variable(const retro_variable *variable);
 	void _load_save_ram();
@@ -200,6 +220,9 @@ public:
 	void set_system_directory(const String &path);
 	String get_system_directory() const;
 	PackedStringArray get_core_log_lines() const;
+	void set_environment_trace(bool p_enabled);
+	bool is_environment_trace_enabled() const;
+	PackedStringArray get_environment_trace_lines() const;
 	bool load_game(const String &path);
 	void run_frame();
 	void stop();

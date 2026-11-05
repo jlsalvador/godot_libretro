@@ -28,7 +28,15 @@ public:
 	// Creates the instance (once) and asks the core to create a device
 	// on it through its negotiation interface. Idempotent per device.
 	bool ensure_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error);
+	// Loads the loader, creates the instance and picks a physical device
+	// without calling into the core: a core's render request is answered from
+	// this, and the real device is built later on the same instance.
+	bool ensure_capable_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error);
 	bool has_device() const { return device != VK_NULL_HANDLE; }
+	// True when a headless surface was created: cores that present through a
+	// swapchain (dolphin) need one to create it, cores that present offscreen
+	// ignore it.
+	bool has_surface() const { return surface != VK_NULL_HANDLE; }
 	const retro_hw_render_interface_vulkan *render_interface() const { return has_device() ? &hw_interface : nullptr; }
 
 	// Copies the last presented frame (see set_image) to tightly packed
@@ -44,6 +52,15 @@ private:
 	PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 
 	VkInstance instance = VK_NULL_HANDLE;
+	// Windowless surface (VK_EXT_headless_surface): it lets a core that
+	// presents through a swapchain (dolphin) create one, since the frontend
+	// has no window of its own for the core.
+	VkSurfaceKHR surface = VK_NULL_HANDLE;
+	PFN_vkCreateHeadlessSurfaceEXT pfnCreateHeadlessSurfaceEXT = nullptr;
+	PFN_vkDestroySurfaceKHR pfnDestroySurfaceKHR = nullptr;
+	// Physical device chosen when the frontend's capability is probed; the
+	// device created later by the core is built on it.
+	VkPhysicalDevice selected_gpu = VK_NULL_HANDLE;
 	VkPhysicalDevice physical_gpu = VK_NULL_HANDLE;
 	VkDevice device = VK_NULL_HANDLE;
 	VkQueue queue = VK_NULL_HANDLE;

@@ -5,12 +5,14 @@
  * It reads the ROM from game.path (the conformant path-only mode) and
  * accepts any non-empty file, so the tests need no real ROM content. */
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <vulkan/vulkan.h>
 
@@ -42,7 +44,16 @@ static struct retro_log_callback log_cb;
 static struct retro_rumble_interface rumble;
 static uint8_t save_ram[SAVE_SIZE];
 static uint64_t run_frames;
-
+/* True while retro_load_game runs: the device factory reports whether the
+ * frontend built the device during the load (the bug this stands in for) or
+ * after it returned (what the frontend must do). */
+static bool in_load_game;
+/* Audio from the core's own thread: libretro cores may push samples from a
+ * thread they create, where the frontend's thread-local session is unset. */
+static bool audio_thread_mode;
+static bool audio_thread_started;
+static bool audio_thread_stop;
+static pthread_t audio_thread;
 
 static void log_info(const char *message) {
   if (log_cb.log)
@@ -122,14 +133,35 @@ static bool dummy_create_device(struct retro_vulkan_context *frontend_context,
   (void)frontend_context;
   (void)instance;
   (void)gpu;
-  (void)surface;
   (void)get_instance_proc_addr;
   (void)required_device_extensions;
   (void)num_required_device_extensions;
   (void)required_device_layers;
   (void)num_required_device_layers;
   (void)required_features;
+  if (log_cb.log) {
+    char message[96];
+    snprintf(message, sizeof(message), "dummy: create_device during_load=%d surface=%d",
+             in_load_game ? 1 : 0, surface != VK_NULL_HANDLE ? 1 : 0);
+    log_cb.log(RETRO_LOG_INFO, "%s", message);
+  }
   return false;
+}
+
+static void dummy_context_reset(void) {
+  const struct retro_hw_render_interface *interface = NULL;
+  const bool available =
+      environment(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void **)&interface);
+  if (log_cb.log) {
+    char message[96];
+    snprintf(message, sizeof(message), "dummy: context reset interface=%d",
+             available && interface ? 1 : 0);
+    log_cb.log(RETRO_LOG_INFO, "%s", message);
+  }
+}
+
+static void dummy_context_destroy(void) {
+  log_info("dummy: context destroy");
 }
 
 static void request_hw_render_before_negotiation(void) {
@@ -138,16 +170,20 @@ static void request_hw_render_before_negotiation(void) {
   hw.context_type = RETRO_HW_CONTEXT_VULKAN;
   hw.version_major = 1;
   hw.version_minor = 1;
-  bool hw_accepted = environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw);
+  hw.context_reset = dummy_context_reset;
+  hw.context_destroy = dummy_context_destroy;
 
   struct retro_hw_render_context_negotiation_interface_vulkan negotiation;
   memset(&negotiation, 0, sizeof(negotiation));
   negotiation.interface_type = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN;
   negotiation.interface_version = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION;
   negotiation.create_device = dummy_create_device;
-  bool negotiation_accepted =
-      environment(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, &negotiation);
 
+  bool hw_accepted;
+  bool negotiation_accepted;
+  hw_accepted = environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw);
+  negotiation_accepted =
+      environment(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, &negotiation);
   if (log_cb.log) {
     char message[128];
     snprintf(message, sizeof(message), "hw render first: request=%d negotiation=%d",
@@ -157,11 +193,33 @@ static void request_hw_render_before_negotiation(void) {
 }
 
 
+static void *audio_worker(void *unused) {
+  (void)unused;
+  static int16_t samples[200];
+  for (int i = 0; i < 200; i++)
+    samples[i] = (int16_t)((i % 2) ? 4096 : -4096);
+  /* This line comes from a thread the core created: the frontend has to
+   * attribute both the audio and the log to this session. */
+  log_info("dummy: audio from worker thread");
+  while (!__atomic_load_n(&audio_thread_stop, __ATOMIC_RELAXED)) {
+    if (audio_sample_batch)
+      audio_sample_batch(samples, 100);
+    struct timespec delay = {0, 10 * 1000 * 1000};
+    nanosleep(&delay, NULL);
+  }
+  return NULL;
+}
+
 bool retro_load_game(const struct retro_game_info *game) {
   FILE *file = fopen(game->path, "rb");
   if (!file)
     return false;
+  char header[16] = {0};
+  const size_t header_size = fread(header, 1, sizeof(header) - 1, file);
   fclose(file);
+  audio_thread_mode = header_size >= 12 && 0 == memcmp(header, "audio-thread", 12);
+
+  in_load_game = true;
   request_hw_render_before_negotiation();
 
   char *system_directory;
@@ -173,10 +231,32 @@ bool retro_load_game(const struct retro_game_info *game) {
     if (0 == stat(path, &bios))
       log_info("found BIOS fixture in system directory");
   }
+  in_load_game = false;
+  log_info("dummy: load returning");
+  if (audio_thread_mode) {
+    audio_thread_stop = false;
+    audio_thread_started = 0 == pthread_create(&audio_thread, NULL, audio_worker, NULL);
+  }
   return true;
 }
 
 void retro_unload_game(void) {
+  if (audio_thread_started) {
+    __atomic_store_n(&audio_thread_stop, true, __ATOMIC_RELAXED);
+    pthread_join(audio_thread, NULL);
+    audio_thread_started = false;
+  }
+}
+
+/* Dolphin-style cores keep a port disconnected until the frontend sets its
+ * device; the frontend must therefore announce the default gamepad itself. */
+void retro_set_controller_port_device(unsigned port, unsigned device) {
+  if (log_cb.log) {
+    char message[80];
+    snprintf(message, sizeof(message), "dummy: port %u device %u", port,
+             device);
+    log_cb.log(RETRO_LOG_INFO, "%s", message);
+  }
 }
 
 void retro_run(void) {
@@ -201,7 +281,10 @@ void retro_run(void) {
     audio[i * 2 + 1] = 0;
   }
   video_refresh(frame, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_PITCH);
-  audio_sample_batch(audio, AUDIO_FRAMES_PER_RUN);
+  /* The worker-thread ROM pushes its audio from another thread; the regular
+     path pushes it here, on the caller's thread. */
+  if (!audio_thread_mode)
+    audio_sample_batch(audio, AUDIO_FRAMES_PER_RUN);
 
   counter++;
   memcpy(save_ram, &counter, sizeof(counter));
