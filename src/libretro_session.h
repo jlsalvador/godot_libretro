@@ -54,7 +54,7 @@ class LibretroSession : public RefCounted {
 	bool core_initialized = false;
 	std::string core_path_key;
 
-	// The namespace cache lives in the translation unit: it outlives every
+	// The core copy cache lives in the translation unit: it outlives every
 	// session, so it is deliberately never destroyed.
 	bool game_loaded = false;
 	// The content is copied into memory only for cores that do not declare
@@ -190,8 +190,8 @@ class LibretroSession : public RefCounted {
 	static int16_t _input_state_callback(unsigned port, unsigned device, unsigned index, unsigned id);
 
 	bool _resolve_symbols();
-	void *_acquire_namespace(const std::string &path, std::string &error);
-	void _release_namespace();
+	void *_acquire_core_copy(const std::string &path, std::string &error);
+	void _release_core_copy();
 	void _register_callbacks();
 	void _unregister_callbacks();
 	bool _configure_directories();

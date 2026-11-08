@@ -7,14 +7,116 @@
 #include <godot_cpp/classes/project_settings.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
+#include <map>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <elf.h>
 #if defined(__GLIBC__)
 #include <link.h>
+#endif
+
+#if defined(__linux__) && defined(SYS_memfd_create)
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+// A memfd must stay open for as long as its dlopen handle is alive: the fd
+// number is part of the loader's path (/proc/self/fd/N), and reusing it would
+// make dlopen return an existing, unrelated core instance.
+std::mutex &memfd_handles_mutex() {
+	static std::mutex *mutex = new std::mutex();
+	return *mutex;
+}
+
+std::map<void *, int> &memfd_handles() {
+	static std::map<void *, int> *handles = new std::map<void *, int>();
+	return *handles;
+}
+
+// Loads a core from an anonymous RAM file. The memfd is its own file (and
+// link map) per session, so core globals stay isolated without dlmopen; it
+// never touches the filesystem. The fd stays open with the handle (see the
+// registry above) so its /proc/self/fd path cannot be reused.
+void *load_core_from_memfd(const std::string &p_path, std::string &r_error) {
+	static std::atomic<unsigned> memfd_counter{0};
+	char name[64];
+	std::snprintf(name, sizeof(name), "roomvr-core-%u", memfd_counter.fetch_add(1));
+	int fd = static_cast<int>(syscall(SYS_memfd_create, name, MFD_CLOEXEC));
+	if (fd < 0) {
+		r_error = std::strerror(errno);
+		return nullptr;
+	}
+	int source = open(p_path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (source < 0) {
+		r_error = std::strerror(errno);
+		close(fd);
+		return nullptr;
+	}
+	char buffer[64 * 1024];
+	bool ok = true;
+	for (;;) {
+		ssize_t read_bytes = read(source, buffer, sizeof(buffer));
+		if (read_bytes < 0) {
+			if (errno == EINTR)
+				continue;
+			r_error = std::strerror(errno);
+			ok = false;
+			break;
+		}
+		if (read_bytes == 0)
+			break;
+		ssize_t written = 0;
+		while (written < read_bytes) {
+			ssize_t write_bytes = write(fd, buffer + written, read_bytes - written);
+			if (write_bytes < 0) {
+				if (errno == EINTR)
+					continue;
+				r_error = std::strerror(errno);
+				ok = false;
+				break;
+			}
+			written += write_bytes;
+		}
+		if (!ok)
+			break;
+	}
+	close(source);
+	if (ok && lseek(fd, 0, SEEK_SET) < 0) {
+		r_error = std::strerror(errno);
+		ok = false;
+	}
+	if (!ok) {
+		close(fd);
+		return nullptr;
+	}
+	char proc_path[64];
+	std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+	void *handle = dlopen(proc_path, RTLD_NOW | RTLD_LOCAL);
+	if (!handle) {
+		const char *error = dlerror();
+		r_error = error ? error : "";
+		close(fd);
+		return nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> lock(memfd_handles_mutex());
+		memfd_handles()[handle] = fd;
+	}
+	return handle;
+}
 #endif
 
 namespace godot {
@@ -36,22 +138,22 @@ public:
 	}
 };
 
-// Process-wide cache of per-core linker namespaces. glibc never reclaims
-// static TLS blocks, so a fresh dlmopen per session exhausts them after a
-// handful of loads; namespaces are therefore reused once their session ends (a
-// second concurrent session of the same core still gets a fresh namespace for
-// isolation).
-// The cache is deliberately never destroyed: the cached namespaces outlive
-// static teardown, and a session can be destroyed after other static objects
-// are gone. The mutex covers every session, so two sessions loading or
-// stopping on different threads cannot corrupt it.
-struct NamespaceCache {
+// Process-wide cache of isolated core copies. A fresh copy per load, loaded
+// with dlopen, keeps core globals separate across concurrent sessions without
+// dlmopen: a dlmopen core thread crashed during glibc's TLS teardown on ARM64
+// (measured with the Vulkan-rendering core when powering a player off). Copies
+// are reused once a session ends, so repeated loads do not leak mappings.
+// The cache is deliberately never destroyed: the cached handles outlive static
+// teardown, and a session can be destroyed after other static objects are
+// gone. The mutex covers every session, so two sessions loading or stopping
+// on different threads cannot corrupt it.
+struct CoreCopyCache {
 	std::mutex mutex;
 	std::map<std::string, std::vector<void *>> entries;
 };
 
-NamespaceCache &namespace_cache() {
-	static NamespaceCache *cache = new NamespaceCache();
+CoreCopyCache &core_copy_cache() {
+	static CoreCopyCache *cache = new CoreCopyCache();
 	return *cache;
 }
 
@@ -159,10 +261,10 @@ LibretroSession::~LibretroSession() {
 	stop();
 }
 
-void LibretroSession::_release_namespace() {
+void LibretroSession::_release_core_copy() {
 	_unregister_callbacks();
 	if (core_handle && !core_path_key.empty()) {
-		NamespaceCache &cache = namespace_cache();
+		CoreCopyCache &cache = core_copy_cache();
 		std::lock_guard<std::mutex> lock(cache.mutex);
 		cache.entries[core_path_key].push_back(core_handle);
 	}
@@ -228,8 +330,8 @@ bool LibretroSession::_resolve_symbols() {
 	return required_symbols;
 }
 
-void *LibretroSession::_acquire_namespace(const std::string &p_path, std::string &r_error) {
-	NamespaceCache &cache = namespace_cache();
+void *LibretroSession::_acquire_core_copy(const std::string &p_path, std::string &r_error) {
+	CoreCopyCache &cache = core_copy_cache();
 	{
 		std::lock_guard<std::mutex> lock(cache.mutex);
 		auto cached = cache.entries.find(p_path);
@@ -240,15 +342,48 @@ void *LibretroSession::_acquire_namespace(const std::string &p_path, std::string
 		}
 	}
 	// The load itself runs outside the cache lock: it is slow, and a second
-	// thread asking for the same core at the same time may simply open another
-	// namespace, which the cache reuses later.
-#if defined(__GLIBC__)
-	// Each core gets its own ELF namespace so core-global state stays
-	// independent across concurrent sessions.
-	void *handle = dlmopen(LM_ID_NEWLM, p_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-#else
-	void *handle = dlopen(p_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	// thread asking for the same core at the same time may simply load another
+	// private instance, which the cache reuses later.
+	// Preferred path: an anonymous RAM file. It is a distinct file (and link
+	// map) per session, so core globals stay isolated without dlmopen, and it
+	// never touches the filesystem.
+	std::string memfd_error;
+#if defined(__linux__) && defined(SYS_memfd_create)
+	{
+		void *handle = load_core_from_memfd(p_path, memfd_error);
+		if (handle)
+			return handle;
+	}
 #endif
+	// Fallback for a kernel without memfd or a core that needs files beside
+	// it ($ORIGIN): a unique copy next to the core, unlinked after loading.
+	static std::atomic<unsigned> load_counter{0};
+	char suffix[96];
+	std::snprintf(suffix, sizeof(suffix), ".roomvr-load-%llu-%u",
+			static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()),
+			load_counter.fetch_add(1));
+	const std::string copy_path = p_path + suffix;
+	std::error_code copy_error;
+	std::filesystem::copy_file(p_path, copy_path,
+			std::filesystem::copy_options::overwrite_existing, copy_error);
+	if (copy_error) {
+		// A read-only core directory cannot hold the copy. Load the original
+		// in the base namespace: concurrent sessions of this core then share
+		// its globals, but they do not hit the dlmopen TLS teardown crash.
+		void *fallback = dlopen(p_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+		if (!fallback) {
+			const char *error = dlerror();
+			r_error = "Could not load the core in isolation: " +
+					(memfd_error.empty() ? std::string() : memfd_error + "; ") +
+					copy_error.message() + (error ? std::string("; ") + error : std::string());
+		}
+		return fallback;
+	}
+	void *handle = dlopen(copy_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	{
+		std::error_code remove_error;
+		std::filesystem::remove(copy_path, remove_error);
+	}
 	if (!handle) {
 		const char *error = dlerror();
 		r_error = error ? error : "";
@@ -302,7 +437,7 @@ bool LibretroSession::load_core(const String &p_path) {
 
 	std::string key = core_path.utf8().get_data();
 	std::string dl_error;
-	core_handle = _acquire_namespace(key, dl_error);
+	core_handle = _acquire_core_copy(key, dl_error);
 	if (!core_handle) {
 		last_error = dl_error.empty() ? "Could not load Libretro core." : dl_error;
 		return false;
@@ -534,7 +669,7 @@ void LibretroSession::stop() {
 		deinit_core();
 	}
 	core_initialized = false;
-	_release_namespace();
+	_release_core_copy();
 	{
 		std::lock_guard<std::mutex> lock(output_mutex);
 		video_rgba.clear();
