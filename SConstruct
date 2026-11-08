@@ -31,6 +31,15 @@ if toolchain:
 
 env = SConscript(os.path.join(godot_cpp_dir, "SConstruct"))
 
+# The extension links libstdc++ and libgcc statically. Without this, their
+# symbols stay in the dynamic table and can interpose on the host process:
+# pulling std::filesystem in exported std::__codecvt_utf8_base and friends,
+# a host with its own VR runtime resolved them from its client library and
+# crashed while creating its instance on ARM64. --exclude-libs hides
+# archive symbols while the extension's own godot_libretro_init stays
+# exported.
+env.Append(LINKFLAGS=["-Wl,--exclude-libs,ALL"])
+
 # SCons runs every action with $ENV, and an Environment built by hand (here or
 # by godot-cpp, which then only fixes PATH) starts with none of it: a compiler
 # cache would see its built-in defaults instead of CCACHE_DIR and HOME.
