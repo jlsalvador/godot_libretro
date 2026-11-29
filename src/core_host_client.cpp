@@ -13,6 +13,11 @@
 #include <thread>
 #include <unistd.h>
 
+#include <godot_cpp/classes/dir_access.hpp>
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
 using namespace godot;
@@ -80,6 +85,22 @@ std::string CoreHostClient::socket_path_for() {
 
 bool CoreHostClient::spawn_host() {
 	if (host_path.empty()) {
+		// Transparent default: the addon's export plugin puts the host beside
+		// the executable; an editor run has it in the addon tree.
+		const String beside = String(OS::get_singleton()->get_executable_path().get_base_dir()).path_join("godot_libretro");
+		if (FileAccess::file_exists(beside)) {
+			host_path = beside.utf8().get_data();
+		} else if (OS::get_singleton()->has_feature("editor")) {
+			const String addon = ProjectSettings::get_singleton()->globalize_path(
+					String("res://addons/godot_libretro/.bin/linux/")
+							.path_join(Engine::get_singleton()->get_architecture_name())
+							.path_join("godot_libretro"));
+			if (FileAccess::file_exists(addon)) {
+				host_path = addon.utf8().get_data();
+			}
+		}
+	}
+	if (host_path.empty()) {
 		set_error("host path is empty");
 		return false;
 	}
@@ -92,9 +113,12 @@ bool CoreHostClient::spawn_host() {
 		return false;
 	}
 	if (child_pid == 0) {
+		const String log_directory = String(OS::get_singleton()->get_user_data_dir()).path_join("logs");
+		DirAccess::make_dir_recursive_absolute(log_directory);
+		const String log_path = log_directory.path_join("godot_libretro.log");
 		execl(host_path.c_str(), host_path.c_str(), "--socket", socket_path.c_str(),
 				"--system-dir", system_directory.c_str(), "--save-dir", save_directory.c_str(),
-				static_cast<char *>(nullptr));
+				"--log-file", log_path.utf8().get_data(), static_cast<char *>(nullptr));
 		_exit(127);
 	}
 	return true;
@@ -295,9 +319,19 @@ void CoreHostClient::run_frame() {
 
 void CoreHostClient::stop() {
 	if (connected) {
+		// A core can hang in its own teardown; do not block the game for the
+		// generic socket timeout, give it a short grace period and kill it.
+		timeval previous = {};
+		socklen_t length = sizeof(previous);
+		getsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &previous, &length);
+		timeval grace = { 0, 750000 };
+		setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &grace, sizeof(grace));
 		int32_t status = 0;
 		std::vector<uint8_t> body;
 		request(CMD_STOP, nullptr, 0, status, body);
+		if (socket_fd >= 0) {
+			setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &previous, sizeof(previous));
+		}
 	}
 	close_socket();
 	kill_host();
@@ -425,7 +459,19 @@ unsigned CoreHostClient::get_video_height() const {
 	return video_height;
 }
 
-unsigned CoreHostClient::get_video_frames_received() const {
+unsigned CoreHostClient::get_video_frames_received() {
+	if (!game_loaded || !connected) {
+		return frame_id;
+	}
+	int32_t status = 0;
+	std::vector<uint8_t> body;
+	if (request(CMD_GET_INFO, nullptr, 0, status, body) && status == STATUS_OK && body.size() == sizeof(CoreInfo)) {
+		CoreInfo info = {};
+		memcpy(&info, body.data(), sizeof(info));
+		frame_id = info.frame_id;
+		video_width = info.width;
+		video_height = info.height;
+	}
 	return frame_id;
 }
 

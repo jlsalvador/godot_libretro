@@ -120,6 +120,7 @@ bootlin_dir = $(bootlin_dir_$(1))
 bootlin_triple = $(bootlin_triple_$(1))
 bootlin_ready = $(BOOTLIN_ROOT)/$(bootlin_dir_$(1))/.verified
 bootlin_cc = $(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))/bin/$(bootlin_triple_$(1))-gcc
+bootlin_cxx = $(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))/bin/$(bootlin_triple_$(1))-g++
 # Prerequisites of the pattern rules below. A $(call) is expanded while the
 # prerequisites are first read, when $* is still empty, so these keep the
 # per-architecture lookup inside a plain variable and only resolve during the
@@ -145,6 +146,10 @@ GODOT_PROJECT := tests/godot
 ADDON_DIR := tests/godot/addons/godot_libretro
 # The addon descriptor ships in the zip, so editing it must rebuild the zip.
 ADDON_GDEXTENSION := $(ADDON_DIR)/godot_libretro.gdextension
+ADDON_PLUGIN := $(ADDON_DIR)/plugin.cfg
+ADDON_EXPORT_PLUGIN := $(ADDON_DIR)/export_plugin.gd
+CORE_HOST := build/core-host/$(HOST_ARCH)/godot_libretro
+CORE_HOSTS := $(foreach a,$(ARCHES),build/core-host/$(a)/godot_libretro)
 
 .PHONY: FORCE all help release package clean \
 	toolchain toolchains submodules \
@@ -204,6 +209,14 @@ bootlin_compile = echo '== $(1)/$(2)'; TOOLCHAIN='$(ROOTDIR)/$(BOOTLIN_ROOT)/$(b
 
 # --- GDExtension: stem is <arch>/<variant>, variant debug or release.
 EXT_LIBS := $(foreach a,$(ARCHES),$(foreach v,debug release,build/godot_libretro/$(a)/$(v)/libgodot_libretro.so))
+
+# The out-of-process frontend: a standalone Libretro host for each target
+# architecture, shipped beside the extension library in the addon.
+build/core-host/%/godot_libretro: host/core_host.cpp src/vulkan_context.cpp src/vulkan_context.h src/core_host_protocol.h $(LIBRETRO_H) | $$(dummy_ready) $(BOOTLIN_VULKAN)/.headers
+	@mkdir -p $(@D)
+	$(call bootlin_cxx,$*) -O2 -s -std=c++17 -fno-exceptions -pthread \
+		-I src -I host -I third_party/libretro-common/include -I $(ROOTDIR)/$(BOOTLIN_VULKAN) \
+		host/core_host.cpp src/vulkan_context.cpp -ldl -lpthread -o $@
 
 # Files of the matrix.
 DIST_ZIP := dist/godot_libretro-linux-extension-$(VERSION).zip
@@ -270,6 +283,8 @@ define godot_recipe
 	cp $(HOST_EXT_DEBUG) $(GODOT_PROJECT)/addons/godot_libretro/.bin/linux/template_debug/$(HOST_ARCH)/ || exit 1; \
 	printf 'dummy rom' > $(GODOT_PROJECT)/roms/sample.dmy || exit 1; \
 	cp $(DUMMY) $(GODOT_PROJECT)/build/libretro/$(HOST_ARCH)/ || exit 1; \
+		mkdir -p $(GODOT_PROJECT)/build/core-host/$(HOST_ARCH) || exit 1; \
+		cp $(CORE_HOST) $(GODOT_PROJECT)/build/core-host/$(HOST_ARCH)/ || exit 1; \
 	printf 'res://addons/godot_libretro/godot_libretro.gdextension\n' > $(GODOT_PROJECT)/.godot/extension_list.cfg || exit 1; \
 	for t in $(GODOT_PROJECT)/tests/test_*.gd; do \
 		echo "== $$t"; \
@@ -277,13 +292,13 @@ define godot_recipe
 	done ) 9>build/godot-project.lock
 endef
 
-test-godot: $(HOST_EXT_DEBUG) $(DUMMY) $(PROBE_ROM) ## Run the headless Godot tests (extension + dummy core).
+test-godot: $(HOST_EXT_DEBUG) $(CORE_HOST) $(DUMMY) $(PROBE_ROM) ## Run the headless Godot tests (extension + dummy core).
 	$(godot_recipe)
 
 ##@ Release
 
 # Full release matrix: the extension for both arches and both variants.
-release: extension-all ## Build the full release matrix (no packaging).
+release: extension-all $(CORE_HOSTS) ## Build the full release matrix (no packaging).
 
 ##@ Packaging
 
@@ -300,7 +315,7 @@ endif
 # addons/ layout a Godot project can extract over its root. A zip is removed
 # before rebuilding: zip would otherwise update the old archive and keep
 # stale entries.
-$(DIST_ZIP): $(EXT_LIBS) LICENSE $(ADDON_GDEXTENSION)
+$(DIST_ZIP): $(EXT_LIBS) $(CORE_HOSTS) LICENSE $(ADDON_GDEXTENSION) $(ADDON_PLUGIN) $(ADDON_EXPORT_PLUGIN)
 	@command -v zip >/dev/null || { echo "Missing zip (see the prerequisites in the README)." >&2; exit 1; }
 	@rm -f $@
 	@mkdir -p $(@D)
@@ -310,15 +325,22 @@ $(DIST_ZIP): $(EXT_LIBS) LICENSE $(ADDON_GDEXTENSION)
 			dir=build/package/addons/godot_libretro/.bin/linux/template_$$v/$$a; \
 			mkdir -p $$dir && cp build/godot_libretro/$$a/$$v/libgodot_libretro.so $$dir/ || exit 1; \
 		done; \
+		dir=build/package/addons/godot_libretro/.bin/linux/$$a; \
+		mkdir -p $$dir && cp build/core-host/$$a/godot_libretro $$dir/ || exit 1; \
+		chmod 755 $$dir/godot_libretro; \
 	done
 	mkdir -p build/package/addons/godot_libretro
 	cp LICENSE build/package/addons/godot_libretro/
 	cp $(ADDON_GDEXTENSION) build/package/addons/godot_libretro/
+	cp $(ADDON_PLUGIN) $(ADDON_EXPORT_PLUGIN) build/package/addons/godot_libretro/
 	@for f in godot_libretro.gdextension LICENSE \
 		.bin/linux/template_debug/arm64/libgodot_libretro.so \
 		.bin/linux/template_debug/x86_64/libgodot_libretro.so \
 		.bin/linux/template_release/arm64/libgodot_libretro.so \
-		.bin/linux/template_release/x86_64/libgodot_libretro.so; do \
+		.bin/linux/template_release/x86_64/libgodot_libretro.so \
+		plugin.cfg export_plugin.gd \
+		.bin/linux/arm64/godot_libretro \
+		.bin/linux/x86_64/godot_libretro; do \
 		test -f build/package/addons/godot_libretro/$$f || { echo "extension package is missing $$f" >&2; exit 1; }; \
 	done
 	cd build/package && zip -9 -rX ../../$@ addons
