@@ -178,6 +178,12 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 	if (!connected || socket_fd < 0) {
 		return false;
 	}
+	if (p_size > MAX_MESSAGE_SIZE) {
+		// Refuse before writing the header: a half-sent message would make
+		// the host drop the connection.
+		set_error("the message is too large for the core host");
+		return false;
+	}
 	const Message message = { p_command, p_size };
 	auto write_all = [&](const void *data, size_t size) {
 		const auto *bytes = static_cast<const uint8_t *>(data);
@@ -200,6 +206,14 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 }
 
 bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status, std::vector<uint8_t> &r_body) {
+	// A save state can be over a hundred megabytes (a disc-based core's
+	// state measured 116 MB) and the core needs seconds to serialize or
+	// restore it: the generic two-second socket timeout would abandon a
+	// request that is still running.
+	const bool bulk = p_command == CMD_SAVE_STATE || p_command == CMD_RESTORE_STATE;
+	const timeval io_timeout = bulk ? timeval{ 30, 0 } : timeval{ 2, 0 };
+	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
 	if (!send_message(p_command, p_data, p_size)) {
 		set_error("the core host connection is closed");
 		connected = false;

@@ -8,6 +8,11 @@ namespace godot_libretro_host {
 
 constexpr uint32_t PROTOCOL_VERSION = 1;
 
+// Largest single message both sides accept. A save state can be large: one
+// from a disc-based core measured 116 MB, so 64 MB was too small and the
+// host dropped the restore.
+constexpr uint32_t MAX_MESSAGE_SIZE = 512u * 1024u * 1024u;
+
 enum Command : uint32_t {
 	CMD_HELLO = 1,
 	CMD_LOAD_CORE,

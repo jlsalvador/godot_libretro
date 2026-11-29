@@ -43,7 +43,6 @@ using namespace godot_libretro_host;
 
 namespace {
 
-constexpr uint32_t MAX_MESSAGE_SIZE = 64u * 1024u * 1024u;
 constexpr size_t AUDIO_RING_MAX_SAMPLES = 96000;
 
 struct Host;
