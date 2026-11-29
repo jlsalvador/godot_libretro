@@ -1,5 +1,12 @@
 #include "libretro_session.h"
 
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <vector>
+
+#include <godot_cpp/core/error_macros.hpp>
+
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -421,6 +428,10 @@ bool LibretroSession::_configure_directories() {
 }
 
 bool LibretroSession::load_core(const String &p_path) {
+	if (core_context_zombie) {
+		last_error = "The previous core did not shut down its context; this session cannot be reused.";
+		return false;
+	}
 	stop();
 	last_error.clear();
 	// The trace is a debugging aid, so an environment variable enables it for
@@ -558,6 +569,10 @@ bool LibretroSession::load_game(const String &p_path) {
 		core_unload_game();
 		game_loaded = false;
 		_stop_hw_render();
+		if (core_context_zombie) {
+			last_error = "The previous core did not shut down its context.";
+			return false;
+		}
 	}
 
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
@@ -664,12 +679,14 @@ void LibretroSession::stop() {
 		ActiveSessionScope active_scope(this);
 		_stop_hw_render();
 	}
-	if (core_initialized && deinit_core) {
+	if (!core_context_zombie && core_initialized && deinit_core) {
 		ActiveSessionScope active_scope(this);
 		deinit_core();
 	}
 	core_initialized = false;
-	_release_core_copy();
+	if (!core_context_zombie) {
+		_release_core_copy();
+	}
 	{
 		std::lock_guard<std::mutex> lock(output_mutex);
 		video_rgba.clear();
@@ -760,18 +777,104 @@ void LibretroSession::_start_hw_render() {
 	}
 }
 
+namespace {
+// How long a core gets to destroy its hardware context before the frontend
+// gives up on it. Healthy cores return in microseconds; the value only bounds
+// a core that would otherwise freeze the whole app.
+constexpr int CONTEXT_DESTROY_TIMEOUT_MS = 500;
+
+std::mutex &context_destroy_mutex() {
+	static std::mutex *mutex = new std::mutex();
+	return *mutex;
+}
+
+// Cores whose context_destroy timed out in this run: later sessions skip the
+// callback instead of paying the timeout (and the leak) again.
+std::set<std::string> &context_destroy_hangs() {
+	static std::set<std::string> *hangs = new std::set<std::string>();
+	return *hangs;
+}
+
+// Quarantined sessions (and their Vulkan devices) are deliberately kept alive
+// for the rest of the process: the abandoned callback may still touch them.
+std::vector<Ref<LibretroSession>> &zombie_sessions() {
+	static std::vector<Ref<LibretroSession>> *zombies =
+			new std::vector<Ref<LibretroSession>>();
+	return *zombies;
+}
+} // namespace
+
 void LibretroSession::_stop_hw_render() {
+	if (!_destroy_core_context()) {
+		// The core is still inside the callback with the device: leave both.
+		return;
+	}
+	vulkan_context.shutdown();
+}
+
+bool LibretroSession::_destroy_core_context() {
+	if (core_context_zombie) {
+		return false;
+	}
 	// context_destroy only pairs with a context_reset this session ran: a
 	// rejected load may have taken the device without ever reaching it.
-	if (hw_context_started && hw_render_request.context_destroy) {
-		hw_render_request.context_destroy();
+	if (!hw_context_started || !hw_render_request.context_destroy) {
+		hw_context_started = false;
+		hw_render_requested = false;
+		has_hw_negotiation = false;
+		std::memset(&hw_render_request, 0, sizeof(hw_render_request));
+		std::memset(&hw_negotiation, 0, sizeof(hw_negotiation));
+		return true;
 	}
-	hw_context_started = false;
-	hw_render_requested = false;
-	has_hw_negotiation = false;
-	std::memset(&hw_render_request, 0, sizeof(hw_render_request));
-	std::memset(&hw_negotiation, 0, sizeof(hw_negotiation));
-	vulkan_context.shutdown();
+	const std::string key = core_name.empty() ? core_path_key : core_name;
+	{
+		std::lock_guard<std::mutex> lock(context_destroy_mutex());
+		if (context_destroy_hangs().count(key)) {
+			// Measured with a Vulkan core: after retro_unload_game its
+			// context_destroy never returns, but the frontend can destroy
+			// the device and the core copy cleanly without it.
+			hw_context_started = false;
+			hw_render_requested = false;
+			has_hw_negotiation = false;
+			std::memset(&hw_render_request, 0, sizeof(hw_render_request));
+			std::memset(&hw_negotiation, 0, sizeof(hw_negotiation));
+			return true;
+		}
+	}
+	// The callback runs on a worker: a core that never returns from its own
+	// teardown must not freeze the frame loop. The active scope keeps the
+	// environment callbacks resolving to this session from that thread.
+	pending_context_destroy = std::async(std::launch::async, [this]() {
+		ActiveSessionScope active_scope(this);
+		hw_render_request.context_destroy();
+	});
+	if (pending_context_destroy.wait_for(std::chrono::milliseconds(
+				CONTEXT_DESTROY_TIMEOUT_MS)) == std::future_status::ready) {
+		pending_context_destroy.get();
+		hw_context_started = false;
+		hw_render_requested = false;
+		has_hw_negotiation = false;
+		std::memset(&hw_render_request, 0, sizeof(hw_render_request));
+		std::memset(&hw_negotiation, 0, sizeof(hw_negotiation));
+		return true;
+	}
+	// Stuck inside its own teardown. Quarantine this session and its device,
+	// keep the core copy out of the cache, and remember the core so later
+	// stops skip the callback.
+	WARN_PRINT(String(("Libretro core '" + key +
+			"' did not return from context_destroy within " +
+			std::to_string(CONTEXT_DESTROY_TIMEOUT_MS) +
+			" ms; skipping it for the rest of this run.").c_str()));
+	{
+		std::lock_guard<std::mutex> lock(context_destroy_mutex());
+		context_destroy_hangs().insert(key);
+	}
+	zombie_sessions().push_back(Ref<LibretroSession>(this));
+	core_context_zombie = true;
+	// The future and the worker are kept with the quarantined session: if the
+	// callback ever returns, it does so into an isolated core copy, and the
+	// process reclaims everything at exit.
+	return false;
 }
 
 

@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/vector2.hpp>
 #include <array>
 #include <atomic>
+#include <future>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -133,6 +134,10 @@ class LibretroSession : public RefCounted {
 	std::atomic<bool> core_options_dirty = false;
 	// Quirks the core declared, kept to know how strict a state must be.
 	uint64_t serialization_quirks = 0;
+	// A core whose context_destroy never returned: this session (and the
+	// Vulkan device it may still touch) is quarantined and never reused.
+	bool core_context_zombie = false;
+	std::future<void> pending_context_destroy;
 	// Tail of the core's log, as formatted by its log interface. The core
 	// logs through a C varargs callback; the lines are kept for inspection
 	// (a BIOS lookup report, a load error) without a live console.
@@ -204,6 +209,7 @@ class LibretroSession : public RefCounted {
 	void _receive_audio_batch(const int16_t *data, size_t frames);
 	int16_t _read_input(unsigned port, unsigned device, unsigned index, unsigned id) const;
 	void _start_hw_render();
+	bool _destroy_core_context();
 	void _stop_hw_render();
 
 protected:

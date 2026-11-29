@@ -161,6 +161,14 @@ static void dummy_context_reset(void) {
 }
 
 static void dummy_context_destroy(void) {
+  const char *hang = getenv("DUMMY_HANG_CONTEXT_DESTROY");
+  if (hang && *hang && hang[0] != '0') {
+    log_info("dummy: context destroy hanging");
+    for (;;) {
+      struct timespec pause = {1, 0};
+      nanosleep(&pause, NULL);
+    }
+  }
   log_info("dummy: context destroy");
 }
 
