@@ -52,12 +52,12 @@ class LibretroSession : public RefCounted {
 	using RetroSetRumbleState = bool (*)(unsigned, retro_rumble_effect, uint16_t);
 
 	void *core_handle = nullptr;
-	bool core_initialized = false;
+	std::atomic<bool> core_initialized{false};
 	std::string core_path_key;
 
 	// The core copy cache lives in the translation unit: it outlives every
 	// session, so it is deliberately never destroyed.
-	bool game_loaded = false;
+	std::atomic<bool> game_loaded{false};
 	// The content is copied into memory only for cores that do not declare
 	// need_fullpath. Past the cap the load falls back to the path, so the cap
 	// bounds the allocation instead of rejecting a load.
@@ -104,6 +104,13 @@ class LibretroSession : public RefCounted {
 	bool core_needs_fullpath = false;
 	// Guards the two output buffers: one thread may drive the session while
 	// the caller reads the last frame or audio chunk from another.
+	// Serializes every call into the core (run_frame, load, stop, save states,
+	// port devices) so a dedicated emulation thread and the main thread can
+	// share one session. Recursive because load_core() starts with stop().
+	mutable std::recursive_mutex core_mutex;
+	// The input snapshot the core reads during run_frame; the main thread
+	// writes it every XR frame.
+	mutable std::mutex input_mutex;
 	mutable std::mutex output_mutex;
 	std::vector<uint8_t> video_rgba;
 	std::vector<int16_t> audio_samples;

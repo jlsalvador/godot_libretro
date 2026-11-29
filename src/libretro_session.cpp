@@ -428,6 +428,7 @@ bool LibretroSession::_configure_directories() {
 }
 
 bool LibretroSession::load_core(const String &p_path) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (core_context_zombie) {
 		last_error = "The previous core did not shut down its context; this session cannot be reused.";
 		return false;
@@ -555,6 +556,7 @@ PackedStringArray LibretroSession::get_environment_trace_lines() const {
 }
 
 bool LibretroSession::load_game(const String &p_path) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	last_error.clear();
 	if (!core_initialized || !core_load_game) {
 		last_error = "Load a Libretro core before loading a game.";
@@ -648,6 +650,7 @@ bool LibretroSession::load_game(const String &p_path) {
 }
 
 void LibretroSession::run_frame() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (!game_loaded || !run_core) {
 		return;
 	}
@@ -666,6 +669,7 @@ void LibretroSession::run_frame() {
 }
 
 void LibretroSession::stop() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (game_loaded && core_unload_game) {
 		_save_save_ram();
 		ActiveSessionScope active_scope(this);
@@ -729,8 +733,11 @@ void LibretroSession::stop() {
 	save_directory_core.clear();
 	save_ram_path.clear();
 	frames_since_save = 0;
-	port_buttons = {};
-	port_axes = {};
+	{
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		port_buttons = {};
+		port_axes = {};
+	}
 	{
 		std::lock_guard<std::mutex> lock(rumble_mutex);
 		port_rumble = {};
@@ -926,6 +933,7 @@ void LibretroSession::_save_save_ram() {
 }
 
 int LibretroSession::get_save_state_size() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (!serialize_size) {
 		last_error = "This core does not support save states.";
 		return 0;
@@ -948,6 +956,7 @@ int LibretroSession::get_save_state_size() {
 }
 
 PackedByteArray LibretroSession::create_save_state() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (!serialize_size || !serialize) {
 		last_error = "This core does not support save states.";
 		return PackedByteArray();
@@ -981,6 +990,7 @@ PackedByteArray LibretroSession::create_save_state() {
 }
 
 bool LibretroSession::restore_save_state(const PackedByteArray &p_state) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (!unserialize) {
 		last_error = "This core does not support save states.";
 		return false;
@@ -1019,6 +1029,7 @@ bool LibretroSession::restore_save_state(const PackedByteArray &p_state) {
 }
 
 void LibretroSession::set_joypad_button(int p_port, int p_button_id, bool p_pressed) {
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
 		return;
 	}
@@ -1028,6 +1039,7 @@ void LibretroSession::set_joypad_button(int p_port, int p_button_id, bool p_pres
 }
 
 void LibretroSession::set_analog_axis(int p_port, int p_axis_id, float p_value) {
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
 		return;
 	}
@@ -1039,6 +1051,7 @@ void LibretroSession::set_analog_axis(int p_port, int p_axis_id, float p_value) 
 }
 
 void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || controller_port_device == nullptr || !core_initialized) {
 		return;
 	}
@@ -1047,6 +1060,7 @@ void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) 
 }
 
 bool LibretroSession::get_joypad_button(int p_port, int p_button_id) const {
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || p_button_id < 0 || p_button_id >= static_cast<int>(port_buttons[p_port].size())) {
 		return false;
 	}
@@ -1054,6 +1068,7 @@ bool LibretroSession::get_joypad_button(int p_port, int p_button_id) const {
 }
 
 float LibretroSession::get_analog_axis(int p_port, int p_axis) const {
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || p_axis < 0 || p_axis >= static_cast<int>(port_axes[p_port].size())) {
 		return 0.0f;
 	}
@@ -1159,9 +1174,20 @@ String LibretroSession::get_last_error() const { return String(last_error.c_str(
 String LibretroSession::get_core_name() const { return String(core_name.c_str()); }
 String LibretroSession::get_core_version() const { return String(core_version.c_str()); }
 String LibretroSession::get_core_extensions() const { return String(core_extensions.c_str()); }
-unsigned LibretroSession::get_video_width() const { return video_width; }
-unsigned LibretroSession::get_video_height() const { return video_height; }
-unsigned LibretroSession::get_video_frames_received() const { return video_frames_received; }
+unsigned LibretroSession::get_video_width() const {
+	std::lock_guard<std::mutex> lock(output_mutex);
+	return video_width;
+}
+
+unsigned LibretroSession::get_video_height() const {
+	std::lock_guard<std::mutex> lock(output_mutex);
+	return video_height;
+}
+
+unsigned LibretroSession::get_video_frames_received() const {
+	std::lock_guard<std::mutex> lock(output_mutex);
+	return video_frames_received;
+}
 double LibretroSession::get_frames_per_second() const { return frames_per_second; }
 double LibretroSession::get_audio_sample_rate() const { return audio_sample_rate; }
 bool LibretroSession::is_core_loaded() const { return core_initialized; }
@@ -1579,6 +1605,7 @@ int16_t LibretroSession::_input_state_callback(unsigned p_port, unsigned p_devic
 	if (!session) {
 		return 0;
 	}
+	std::lock_guard<std::mutex> input_lock(session->input_mutex);
 	return session->_read_input(p_port, p_device, p_index, p_id);
 }
 
