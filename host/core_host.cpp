@@ -783,21 +783,8 @@ struct Host {
 		if (trace_enabled()) {
 			log_line("trace: load_game returned");
 		}
-		// Plug the pads before the core's render context exists: the
-		// in-process session has always done it in this order, and a core
-		// that rebuilds its input descriptors on a port change (Dolphin)
-		// must see the same state there.
-		if (set_controller_port_device) {
-			for (unsigned port = 0; port < 4; port++) {
-				if (trace_enabled()) {
-					log_line("trace: port %u <- JOYPAD begin", port);
-				}
-				set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
-				if (trace_enabled()) {
-					log_line("trace: port %u <- JOYPAD done", port);
-				}
-			}
-		}
+		// The ports stay untouched here: the client plugs them (and applies
+		// the core's own wiring) after the load and after every restore.
 		if (trace_enabled()) {
 			log_line("trace: hw begin (negotiation=%d)", has_negotiation ? 1 : 0);
 		}
@@ -1064,6 +1051,10 @@ struct Host {
 						const std::string error = "the core rejected the save state";
 						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
 					}
+					// Do not re-plug the pads here: a core that updates its
+					// input inside the state load (Dolphin) deadlocks when the
+					// frontend asks it from the same call. The caller plugs
+					// them again as separate commands.
 					return { STATUS_OK, {} };
 				}
 			case CMD_SET_PORT_DEVICE:
