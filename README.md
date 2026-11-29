@@ -8,8 +8,9 @@ presented through a frontend-owned Vulkan device.
 The release artifact is a single zip for Linux:
 
 - `godot_libretro-linux-extension-<version>.zip`: the GDExtension for both
-  architectures, debug and release. Extract it over a Godot project root and
-  it lands in `addons/godot_libretro/.bin/...`.
+  architectures, debug and release, plus `godot_libretro` for each
+  architecture and the export plugin. Extract it over a Godot project root and
+  it lands in `addons/godot_libretro/...`.
 
 ## Cores
 
@@ -62,6 +63,25 @@ another architecture, e.g. to run the harness on a device.
 Builds go through ccache when it is installed (`CCACHE=` disables it, and
 `CCACHE_DIR` moves the cache); the cache lives in `.ccache/`, which `make
 clean` keeps, and CI enables it the same way.
+
+## Core host (out of process)
+
+The extension can run a core in a separate process instead of inside the
+Godot process. `CoreHostClient` launches `godot_libretro` (shipped
+in the addon under `.bin/linux/<arch>/`), sends the core and content paths,
+and streams frames, audio and input over a local socket. The host owns the
+core for its whole lifetime: a crash or a hung teardown kills only that
+helper, and the client reports it and can start another one.
+
+The addon ships an `EditorExportPlugin` (`plugin.cfg` / `export_plugin.gd`):
+enable it once in Project Settings › Plugins, and an export copies the host
+beside the executable and keeps it out of the `.pck`. Without a configured
+host path, the client uses that sibling binary; in the editor it falls back
+to the addon path. The in-process `LibretroSession` remains available for
+editor runs and tests.
+
+The host is built with `make release` (or `make package`) for both
+architectures with the same pinned Buildroot toolchain as the extension.
 
 ## Architecture and the glibc baseline
 
