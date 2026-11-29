@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstdint>
+
+// Wire format shared by the core host and its clients. Fixed little-endian
+// structs; variable payloads follow the header and are length-prefixed.
+namespace godot_libretro_host {
+
+constexpr uint32_t PROTOCOL_VERSION = 1;
+
+enum Command : uint32_t {
+	CMD_HELLO = 1,
+	CMD_LOAD_CORE,
+	CMD_LOAD_GAME,
+	CMD_SET_OPTION,
+	CMD_INPUT,
+	CMD_GET_FRAME,
+	CMD_GET_AUDIO,
+	CMD_SAVE_STATE,
+	CMD_RESTORE_STATE,
+	CMD_GET_INFO,
+	CMD_GET_RUMBLE,
+	CMD_SET_PORT_DEVICE,
+	CMD_STOP,
+	CMD_QUIT,
+};
+
+enum Status : int32_t {
+	STATUS_OK = 0,
+	STATUS_ERROR = -1,
+	STATUS_NO_FRAME = 1,
+};
+
+#pragma pack(push, 1)
+struct Message {
+	uint32_t command;
+	uint32_t size;
+};
+
+struct Reply {
+	uint32_t command;
+	int32_t status;
+	uint32_t size;
+};
+
+struct InputState {
+	uint32_t buttons[4];
+	int16_t axes[4][4];
+};
+
+struct CoreInfo {
+	double frames_per_second;
+	double audio_sample_rate;
+	uint32_t width;
+	uint32_t height;
+	uint32_t frame_id;
+};
+
+struct PortDevice {
+	uint32_t port;
+	uint32_t device;
+};
+
+struct RumbleState {
+	uint16_t strong[4];
+	uint16_t weak[4];
+};
+#pragma pack(pop)
+
+} // namespace godot_libretro_host

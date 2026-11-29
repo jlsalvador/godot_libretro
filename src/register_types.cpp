@@ -1,4 +1,5 @@
 #include "libretro_session.h"
+#include "core_host_client.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/defs.hpp>
@@ -9,6 +10,7 @@ using namespace godot;
 void initialize_godot_libretro(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_SCENE) {
 		GDREGISTER_CLASS(LibretroSession);
+		GDREGISTER_CLASS(CoreHostClient);
 	}
 }
 

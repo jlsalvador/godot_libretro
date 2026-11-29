@@ -1,0 +1,1197 @@
+// godot_libretro core host: a small, Godot-free Libretro frontend.
+//
+// It loads one core/game, runs it on its own clock, answers a line-framed
+// request/response protocol on a Unix socket, and exits when the client asks
+// it to stop. Keeping the core in this process is what lets a crashing or
+// hanging core be killed without taking the game down.
+
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <memory>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <libretro.h>
+#include <libretro_vulkan.h>
+
+#include "../src/core_host_protocol.h"
+#include "../src/vulkan_context.h"
+
+using namespace godot_libretro_host;
+
+namespace {
+
+constexpr uint32_t MAX_MESSAGE_SIZE = 64u * 1024u * 1024u;
+constexpr size_t AUDIO_RING_MAX_SAMPLES = 96000;
+
+struct Host;
+
+struct CoreCommand {
+	uint32_t type = 0;
+	std::vector<uint8_t> payload;
+	std::promise<std::pair<int32_t, std::vector<uint8_t>>> result;
+};
+
+Host *g_host = nullptr;
+
+void log_line(const char *format, ...) {
+	va_list args;
+	va_start(args, format);
+	fprintf(stderr, "godot_libretro: ");
+	vfprintf(stderr, format, args);
+	fprintf(stderr, "\n");
+	va_end(args);
+	fflush(stderr);
+}
+
+struct Host {
+	int listen_fd = -1;
+	int client_fd = -1;
+	std::string socket_path;
+	std::string system_directory;
+	std::string save_directory;
+	std::string core_path;
+
+	void *core_handle = nullptr;
+	bool core_initialized = false;
+	std::atomic<bool> game_loaded{false};
+	bool need_fullpath = false;
+	bool logged_first_frame = false;
+
+	void (*set_environment)(retro_environment_t) = nullptr;
+	void (*set_video_refresh)(retro_video_refresh_t) = nullptr;
+	void (*set_audio_sample)(retro_audio_sample_t) = nullptr;
+	void (*set_audio_sample_batch)(retro_audio_sample_batch_t) = nullptr;
+	void (*set_input_poll)(retro_input_poll_t) = nullptr;
+	void (*set_input_state)(retro_input_state_t) = nullptr;
+	void (*init_core)() = nullptr;
+	void (*deinit_core)() = nullptr;
+	void (*get_system_info)(retro_system_info *) = nullptr;
+	void (*get_system_av_info)(retro_system_av_info *) = nullptr;
+	bool (*load_game)(const retro_game_info *) = nullptr;
+	void (*unload_game)() = nullptr;
+	void (*run_core)() = nullptr;
+	size_t (*serialize_size)() = nullptr;
+	bool (*serialize)(void *, size_t) = nullptr;
+	bool (*unserialize)(const void *, size_t) = nullptr;
+	void (*set_controller_port_device)(unsigned, unsigned) = nullptr;
+
+	std::string core_name;
+	std::string core_version;
+	std::string core_extensions;
+	std::string core_id;
+	std::string save_directory_core;
+	std::string save_ram_path;
+	void *(*get_memory_data)(unsigned) = nullptr;
+	size_t (*get_memory_size)(unsigned) = nullptr;
+	unsigned frames_since_save = 0;
+
+	retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+	retro_hw_render_callback hw_render = {};
+	retro_hw_render_context_negotiation_interface_vulkan negotiation = {};
+	bool hw_requested = false;
+	bool hw_started = false;
+	bool has_negotiation = false;
+	godot::VulkanContext vulkan;
+
+	std::mutex video_mutex;
+	std::vector<uint8_t> video_rgba;
+	unsigned video_width = 0;
+	unsigned video_height = 0;
+	uint32_t frame_id = 0;
+
+	std::mutex audio_mutex;
+	std::vector<int16_t> audio;
+	double audio_sample_rate = 48000.0;
+
+	std::mutex input_mutex;
+	InputState input = {};
+
+	std::mutex options_mutex;
+	std::map<std::string, std::string> option_defaults;
+	std::map<std::string, std::string> option_values;
+	std::atomic<bool> options_dirty{false};
+
+	std::mutex rumble_mutex;
+	RumbleState rumble = {};
+
+	double fps = 60.0;
+	unsigned base_width = 0;
+	unsigned base_height = 0;
+	uint64_t serialization_quirks = 0;
+	std::atomic<bool> quit_requested{false};
+
+	// Emulation runs on its own thread; the client thread only reads the
+	// published frame/audio buffers and enqueues the calls that touch the
+	// core, so a long core frame never blocks a client request.
+	std::thread emu_thread;
+	std::mutex command_mutex;
+	std::condition_variable command_cv;
+	std::deque<std::shared_ptr<CoreCommand>> core_commands;
+	std::atomic<bool> stop_emu{false};
+
+	// ---- callbacks -----------------------------------------------------
+
+	static bool environment_cb(unsigned command, void *data) {
+		return g_host && g_host->environment(command, data);
+	}
+
+	static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
+		if (g_host) {
+			g_host->receive_video(data, width, height, pitch);
+		}
+	}
+
+	static void audio_cb(int16_t left, int16_t right) {
+		if (g_host) {
+			g_host->receive_audio(&left, 1);
+		}
+	}
+
+	static size_t audio_batch_cb(const int16_t *data, size_t frames) {
+		if (g_host && data && frames) {
+			g_host->receive_audio(data, frames);
+		}
+		return frames;
+	}
+
+	static void input_poll_cb() {}
+
+	static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
+		return g_host ? g_host->read_input(port, device, index, id) : 0;
+	}
+
+	static bool rumble_cb(unsigned port, retro_rumble_effect effect, uint16_t strength) {
+		return g_host && g_host->set_rumble(port, effect, strength);
+	}
+
+	static void log_cb(retro_log_level level, const char *format, ...) {
+		va_list args;
+		va_start(args, format);
+		char line[2048];
+		vsnprintf(line, sizeof(line), format, args);
+		va_end(args);
+		const char *name = level == RETRO_LOG_ERROR ? "error"
+				: level == RETRO_LOG_WARN ? "warn"
+				: level == RETRO_LOG_INFO ? "info"
+				: "debug";
+		fprintf(stderr, "godot_libretro: core[%s] %s\n", name, line);
+		fflush(stderr);
+	}
+
+	// ---- runtime -------------------------------------------------------
+
+	bool environment(unsigned command, void *data) {
+		switch (command) {
+			case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
+				if (!data) {
+					return false;
+				}
+				const auto format = *static_cast<retro_pixel_format *>(data);
+				if (format != RETRO_PIXEL_FORMAT_0RGB1555 && format != RETRO_PIXEL_FORMAT_RGB565 && format != RETRO_PIXEL_FORMAT_XRGB8888) {
+					return false;
+				}
+				pixel_format = format;
+				return true;
+			}
+			case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+				if (data) {
+					*static_cast<bool *>(data) = true;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+				if (data) {
+					*static_cast<const char **>(data) = system_directory.c_str();
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+				if (data) {
+					*static_cast<const char **>(data) = save_directory_core.c_str();
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY:
+				if (data) {
+					*static_cast<const char **>(data) = system_directory.c_str();
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_LIBRETRO_PATH:
+				if (data) {
+					*static_cast<const char **>(data) = core_path.c_str();
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_VARIABLE: {
+				if (!data) {
+					return false;
+				}
+				auto *variable = static_cast<retro_variable *>(data);
+				if (!variable || !variable->key) {
+					return false;
+				}
+				std::lock_guard<std::mutex> lock(options_mutex);
+				const auto value = option_values.find(variable->key);
+				if (value != option_values.end()) {
+					variable->value = value->second.c_str();
+					return true;
+				}
+				const auto fallback = option_defaults.find(variable->key);
+				if (fallback != option_defaults.end()) {
+					variable->value = fallback->second.c_str();
+					return true;
+				}
+				variable->value = nullptr;
+				return false;
+			}
+			case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+				if (data) {
+					*static_cast<bool *>(data) = options_dirty.exchange(false);
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_VARIABLES: {
+				if (!data) {
+					return false;
+				}
+				std::lock_guard<std::mutex> lock(options_mutex);
+				const auto *variable = static_cast<const retro_variable *>(data);
+				for (; variable && variable->key; ++variable) {
+					if (!variable->value) {
+						continue;
+					}
+					// "Description; default|other|...": the first token wins.
+					const std::string text = variable->value;
+					const size_t separator = text.find(';');
+					if (separator == std::string::npos) {
+						continue;
+					}
+					std::string value = text.substr(separator + 1);
+					const size_t pipe = value.find('|');
+					if (pipe != std::string::npos) {
+						value = value.substr(0, pipe);
+					}
+					value.erase(0, value.find_first_not_of(' '));
+					if (!value.empty() && value.find_last_not_of(' ') != std::string::npos) {
+						value.erase(value.find_last_not_of(' ') + 1);
+					}
+					if (!value.empty()) {
+						option_defaults[variable->key] = value;
+					}
+				}
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+				return true;
+			case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+				if (data) {
+					auto *log = static_cast<retro_log_callback *>(data);
+					log->log = &Host::log_cb;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+				if (data) {
+					*static_cast<bool *>(data) = true;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
+				if (data) {
+					auto *interface = static_cast<retro_rumble_interface *>(data);
+					interface->set_rumble_state = &Host::rumble_cb;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_LANGUAGE:
+				if (data) {
+					*static_cast<unsigned *>(data) = RETRO_LANGUAGE_ENGLISH;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_JIT_CAPABLE:
+				if (data) {
+					*static_cast<bool *>(data) = true;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT:
+				if (data) {
+					*static_cast<retro_savestate_context *>(data) = RETRO_SAVESTATE_CONTEXT_NORMAL;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS:
+				if (data) {
+					serialization_quirks = *static_cast<uint64_t *>(data);
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
+				return true;
+			case RETRO_ENVIRONMENT_GET_USERNAME:
+				if (data) {
+					*static_cast<const char **>(data) = "player";
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
+				if (data) {
+					*static_cast<bool *>(data) = false;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_HW_RENDER:
+				if (!data) {
+					return false;
+				}
+				{
+					const auto *request = static_cast<const retro_hw_render_callback *>(data);
+					if (request->context_type != RETRO_HW_CONTEXT_VULKAN) {
+						return false;
+					}
+					hw_render = *request;
+					hw_requested = true;
+				}
+				if (has_negotiation) {
+					// Negotiation-first: tell the core whether this frontend
+					// can actually provide the device before it commits to the
+					// hardware renderer; the instance is reused after load.
+					std::string error;
+					if (!vulkan.ensure_capable_device(&negotiation, error)) {
+						vulkan.shutdown();
+						hw_requested = false;
+						log_line("Vulkan capability probe failed: %s", error.c_str());
+						return false;
+					}
+				}
+				return true;
+			case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+				if (!data) {
+					return false;
+				}
+				{
+					const auto *interface = static_cast<const retro_hw_render_context_negotiation_interface_vulkan *>(data);
+					if (interface->interface_type != RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) {
+						return false;
+					}
+					negotiation = *interface;
+					has_negotiation = true;
+				}
+				return true;
+			case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
+				if (data && hw_started) {
+					const retro_hw_render_interface_vulkan *interface = vulkan.render_interface();
+					if (interface) {
+						*static_cast<const retro_hw_render_interface_vulkan **>(data) = interface;
+						return true;
+					}
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_GEOMETRY:
+				if (data) {
+					// A geometry-only update carries retro_game_geometry, not
+					// the whole av_info: casting it to av_info read garbage in
+					// the timing fields and changed the frame clock (measured:
+					// the game ran at the display rate instead of its own).
+					const auto *geometry = static_cast<const retro_game_geometry *>(data);
+					base_width = geometry->base_width;
+					base_height = geometry->base_height;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+				if (data) {
+					const auto *info = static_cast<const retro_system_av_info *>(data);
+					base_width = info->geometry.base_width;
+					base_height = info->geometry.base_height;
+					fps = info->timing.fps > 0.0 ? info->timing.fps : fps;
+					audio_sample_rate = info->timing.sample_rate > 0.0 ? info->timing.sample_rate : audio_sample_rate;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SHUTDOWN:
+				quit_requested = true;
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	void receive_video(const void *data, unsigned width, unsigned height, size_t pitch) {
+		std::lock_guard<std::mutex> lock(video_mutex);
+		if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+			std::string error;
+			if (vulkan.readback_frame(width, height, video_rgba, error)) {
+				video_width = width;
+				video_height = height;
+				frame_id++;
+				if (!logged_first_frame) {
+					logged_first_frame = true;
+					log_line("first frame %ux%u", width, height);
+				}
+			} else if (!error.empty()) {
+				static std::string last;
+				if (error != last) {
+					last = error;
+					log_line("readback: %s", error.c_str());
+				}
+			}
+			return;
+		}
+		if (!data || width == 0 || height == 0) {
+			return;
+		}
+		video_width = width;
+		video_height = height;
+		video_rgba.resize(static_cast<size_t>(width) * height * 4);
+		const auto *source = static_cast<const uint8_t *>(data);
+		for (unsigned y = 0; y < height; y++) {
+			const uint8_t *row = source + static_cast<size_t>(y) * pitch;
+			for (unsigned x = 0; x < width; x++) {
+				uint8_t *destination = &video_rgba[(static_cast<size_t>(y) * width + x) * 4];
+				if (pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
+					uint32_t pixel;
+					memcpy(&pixel, row + x * 4, sizeof(pixel));
+					destination[0] = (pixel >> 16) & 0xFF;
+					destination[1] = (pixel >> 8) & 0xFF;
+					destination[2] = pixel & 0xFF;
+				} else {
+					uint16_t pixel;
+					memcpy(&pixel, row + x * 2, sizeof(pixel));
+					if (pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
+						destination[0] = (pixel >> 8) & 0xF8;
+						destination[0] |= destination[0] >> 5;
+						destination[1] = (pixel >> 3) & 0xFC;
+						destination[1] |= destination[1] >> 6;
+						destination[2] = (pixel << 3) & 0xF8;
+						destination[2] |= destination[2] >> 5;
+					} else {
+						destination[0] = (pixel >> 7) & 0xF8;
+						destination[0] |= destination[0] >> 5;
+						destination[1] = (pixel >> 2) & 0xF8;
+						destination[1] |= destination[1] >> 5;
+						destination[2] = (pixel << 3) & 0xF8;
+						destination[2] |= destination[2] >> 5;
+					}
+				}
+				destination[3] = 255;
+			}
+		}
+		frame_id++;
+	}
+
+	void receive_audio(const int16_t *data, size_t frames) {
+		std::lock_guard<std::mutex> lock(audio_mutex);
+		audio.insert(audio.end(), data, data + frames * 2);
+		if (audio.size() > AUDIO_RING_MAX_SAMPLES) {
+			audio.erase(audio.begin(), audio.begin() + (audio.size() - AUDIO_RING_MAX_SAMPLES));
+		}
+	}
+
+	int16_t read_input(unsigned port, unsigned device, unsigned index, unsigned id) {
+		(void)index;
+		if (port >= 4) {
+			return 0;
+		}
+		if (device == RETRO_DEVICE_JOYPAD) {
+			std::lock_guard<std::mutex> lock(input_mutex);
+			if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
+				return static_cast<int16_t>(input.buttons[port] & 0xFFFFu);
+			}
+			if (id < 16) {
+				return (input.buttons[port] >> id) & 1;
+			}
+			return 0;
+		}
+		if (device == RETRO_DEVICE_ANALOG) {
+			if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y) {
+				return 0;
+			}
+			std::lock_guard<std::mutex> lock(input_mutex);
+			return input.axes[port][index * 2 + id];
+		}
+		return 0;
+	}
+
+	bool set_rumble(unsigned port, retro_rumble_effect effect, uint16_t strength) {
+		if (port >= 4) {
+			return false;
+		}
+		std::lock_guard<std::mutex> lock(rumble_mutex);
+		if (effect == RETRO_RUMBLE_STRONG) {
+			rumble.strong[port] = strength;
+		} else if (effect == RETRO_RUMBLE_WEAK) {
+			rumble.weak[port] = strength;
+		} else {
+			return false;
+		}
+		return true;
+	}
+
+	// ---- socket --------------------------------------------------------
+
+	static bool write_all(int fd, const void *data, size_t size) {
+		const auto *bytes = static_cast<const uint8_t *>(data);
+		while (size > 0) {
+			const ssize_t written = write(fd, bytes, size);
+			if (written <= 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				return false;
+			}
+			bytes += written;
+			size -= static_cast<size_t>(written);
+		}
+		return true;
+	}
+
+	static bool read_all(int fd, void *data, size_t size) {
+		auto *bytes = static_cast<uint8_t *>(data);
+		while (size > 0) {
+			const ssize_t got = read(fd, bytes, size);
+			if (got <= 0) {
+				if (got < 0 && errno == EINTR) {
+					continue;
+				}
+				return false;
+			}
+			bytes += got;
+			size -= static_cast<size_t>(got);
+		}
+		return true;
+	}
+
+	bool reply(uint32_t command, int32_t status, const void *data, uint32_t size) {
+		Reply header = { command, status, size };
+		if (!write_all(client_fd, &header, sizeof(header))) {
+			return false;
+		}
+		return size == 0 || write_all(client_fd, data, size);
+	}
+
+	bool reply_error(uint32_t command, const std::string &message) {
+		return reply(command, STATUS_ERROR, message.data(), static_cast<uint32_t>(message.size()));
+	}
+
+	bool open_socket(const char *path) {
+		socket_path = path;
+		unlink(socket_path.c_str());
+		listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (listen_fd < 0) {
+			log_line("socket: %s", strerror(errno));
+			return false;
+		}
+		sockaddr_un address = {};
+		address.sun_family = AF_UNIX;
+		if (socket_path.size() >= sizeof(address.sun_path)) {
+			log_line("socket path too long");
+			close(listen_fd);
+			return false;
+		}
+		strncpy(address.sun_path, socket_path.c_str(), sizeof(address.sun_path) - 1);
+		if (bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || listen(listen_fd, 1) != 0) {
+			log_line("bind/listen: %s", strerror(errno));
+			close(listen_fd);
+			return false;
+		}
+		log_line("listening on %s", socket_path.c_str());
+		return true;
+	}
+
+	bool accept_client(int timeout_ms) {
+		pollfd entry = { listen_fd, POLLIN, 0 };
+		const int ready = poll(&entry, 1, timeout_ms);
+		if (ready <= 0) {
+			return false;
+		}
+		client_fd = accept(listen_fd, nullptr, nullptr);
+		return client_fd >= 0;
+	}
+
+	// ---- core ----------------------------------------------------------
+
+	void close_core() {
+		if (game_loaded.load()) {
+			save_ram();
+			if (unload_game) {
+				unload_game();
+			}
+			game_loaded = false;
+		}
+		if (hw_started) {
+			if (hw_render.context_destroy) {
+				hw_render.context_destroy();
+			}
+			hw_started = false;
+			vulkan.shutdown();
+		}
+		if (core_initialized && deinit_core) {
+			deinit_core();
+		}
+		core_initialized = false;
+		if (core_handle) {
+			dlclose(core_handle);
+			core_handle = nullptr;
+		}
+	}
+
+	bool load_core(const std::string &path, std::string &error) {
+		close_core();
+		core_path = path;
+		core_handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+		if (!core_handle) {
+			error = dlerror();
+			return false;
+		}
+		auto resolve = [&](auto &function, const char *name) {
+			function = reinterpret_cast<std::decay_t<decltype(function)>>(dlsym(core_handle, name));
+			if (!function) {
+				error = std::string("missing symbol ") + name;
+				return false;
+			}
+			return true;
+		};
+		if (!resolve(set_environment, "retro_set_environment") ||
+				!resolve(set_video_refresh, "retro_set_video_refresh") ||
+				!resolve(set_audio_sample, "retro_set_audio_sample") ||
+				!resolve(set_audio_sample_batch, "retro_set_audio_sample_batch") ||
+				!resolve(set_input_poll, "retro_set_input_poll") ||
+				!resolve(set_input_state, "retro_set_input_state") ||
+				!resolve(init_core, "retro_init") ||
+				!resolve(deinit_core, "retro_deinit") ||
+				!resolve(get_system_info, "retro_get_system_info") ||
+				!resolve(get_system_av_info, "retro_get_system_av_info") ||
+				!resolve(load_game, "retro_load_game") ||
+				!resolve(unload_game, "retro_unload_game") ||
+				!resolve(run_core, "retro_run")) {
+			dlclose(core_handle);
+			core_handle = nullptr;
+			return false;
+		}
+		get_memory_data = reinterpret_cast<decltype(get_memory_data)>(dlsym(core_handle, "retro_get_memory_data"));
+		get_memory_size = reinterpret_cast<decltype(get_memory_size)>(dlsym(core_handle, "retro_get_memory_size"));
+		serialize_size = reinterpret_cast<decltype(serialize_size)>(dlsym(core_handle, "retro_serialize_size"));
+		serialize = reinterpret_cast<decltype(serialize)>(dlsym(core_handle, "retro_serialize"));
+		unserialize = reinterpret_cast<decltype(unserialize)>(dlsym(core_handle, "retro_unserialize"));
+		set_controller_port_device = reinterpret_cast<decltype(set_controller_port_device)>(dlsym(core_handle, "retro_set_controller_port_device"));
+		set_environment(&Host::environment_cb);
+		set_video_refresh(&Host::video_cb);
+		set_audio_sample(&Host::audio_cb);
+		set_audio_sample_batch(&Host::audio_batch_cb);
+		set_input_poll(&Host::input_poll_cb);
+		set_input_state(&Host::input_state_cb);
+		init_core();
+		core_initialized = true;
+		retro_system_info info = {};
+		get_system_info(&info);
+		core_name = info.library_name ? info.library_name : "core";
+		core_version = info.library_version ? info.library_version : "";
+		core_extensions = info.valid_extensions ? info.valid_extensions : "";
+		need_fullpath = info.need_fullpath;
+		{
+			// The session's save folder is <save dir>/<core file stem>, the
+			// same layout the in-process extension uses, so a game keeps its
+			// battery saves across both backends.
+			std::string stem = core_path;
+			const size_t slash = stem.find_last_of('/');
+			if (slash != std::string::npos) {
+				stem = stem.substr(slash + 1);
+			}
+			const size_t dot = stem.find_last_of('.');
+			if (dot != std::string::npos) {
+				stem = stem.substr(0, dot);
+			}
+			core_id = stem;
+			save_directory_core = save_directory + "/" + core_id;
+			std::error_code error;
+			std::filesystem::create_directories(save_directory_core, error);
+		}
+		log_line("loaded %s %s", core_name.c_str(), core_version.c_str());
+		return true;
+	}
+
+	bool start_game(const std::string &path, std::string &error, CoreInfo &out) {
+		retro_game_info game = {};
+		game.path = path.c_str();
+		std::vector<uint8_t> content;
+		if (!need_fullpath) {
+			FILE *file = fopen(path.c_str(), "rb");
+			if (!file) {
+				error = "could not open the content file";
+				return false;
+			}
+			fseek(file, 0, SEEK_END);
+			const long size = ftell(file);
+			fseek(file, 0, SEEK_SET);
+			if (size < 0 || size > 64 * 1024 * 1024) {
+				fclose(file);
+				error = "content is too large for the in-memory path";
+				return false;
+			}
+			content.resize(static_cast<size_t>(size));
+			if (size > 0 && fread(content.data(), 1, content.size(), file) != content.size()) {
+				fclose(file);
+				error = "could not read the complete content file";
+				return false;
+			}
+			fclose(file);
+			game.data = content.data();
+			game.size = content.size();
+		}
+		if (!load_game(&game)) {
+			error = "the core rejected the content";
+			return false;
+		}
+		game_loaded = true;
+		if (hw_requested) {
+			if (has_negotiation) {
+				std::string device_error;
+				if (!vulkan.ensure_device(&negotiation, device_error)) {
+					log_line("Vulkan device unavailable: %s", device_error.c_str());
+				}
+			}
+			hw_started = true;
+			if (hw_render.context_reset) {
+				hw_render.context_reset();
+			}
+		}
+		retro_system_av_info av = {};
+		get_system_av_info(&av);
+		base_width = av.geometry.base_width;
+		base_height = av.geometry.base_height;
+		fps = av.timing.fps > 0.0 ? av.timing.fps : 60.0;
+		audio_sample_rate = av.timing.sample_rate > 0.0 ? av.timing.sample_rate : 48000.0;
+		if (set_controller_port_device) {
+			for (unsigned port = 0; port < 4; port++) {
+				set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+			}
+		}
+		out.frames_per_second = fps;
+		out.audio_sample_rate = audio_sample_rate;
+		out.width = base_width;
+		out.height = base_height;
+		out.frame_id = 0;
+		{
+			std::string stem = path;
+			const size_t slash = stem.find_last_of('/');
+			if (slash != std::string::npos) {
+				stem = stem.substr(slash + 1);
+			}
+			const size_t dot = stem.find_last_of('.');
+			if (dot != std::string::npos) {
+				stem = stem.substr(0, dot);
+			}
+			save_ram_path = save_directory_core + "/" + stem + ".srm";
+			frames_since_save = 0;
+			load_save_ram();
+		}
+		log_line("loaded content %s (%.2f fps, %.0f Hz)", path.c_str(), fps, audio_sample_rate);
+		return true;
+	}
+
+	void save_ram() {
+		if (!game_loaded.load() || save_ram_path.empty() || !get_memory_data || !get_memory_size) {
+			return;
+		}
+		const void *memory = get_memory_data(RETRO_MEMORY_SAVE_RAM);
+		const size_t size = get_memory_size(RETRO_MEMORY_SAVE_RAM);
+		if (!memory || size == 0 || size > 64u * 1024u * 1024u) {
+			return;
+		}
+		FILE *file = fopen(save_ram_path.c_str(), "wb");
+		if (file) {
+			fwrite(memory, 1, size, file);
+			fclose(file);
+		}
+	}
+
+	void load_save_ram() {
+		if (!game_loaded.load() || save_ram_path.empty() || !get_memory_data || !get_memory_size) {
+			return;
+		}
+		void *memory = get_memory_data(RETRO_MEMORY_SAVE_RAM);
+		const size_t size = get_memory_size(RETRO_MEMORY_SAVE_RAM);
+		if (!memory || size == 0) {
+			return;
+		}
+		FILE *file = fopen(save_ram_path.c_str(), "rb");
+		if (!file) {
+			return;
+		}
+		fseek(file, 0, SEEK_END);
+		const long length = ftell(file);
+		fseek(file, 0, SEEK_SET);
+		if (length <= 0 || static_cast<size_t>(length) > 64u * 1024u * 1024u) {
+			fclose(file);
+			return;
+		}
+		std::vector<uint8_t> data(static_cast<size_t>(length));
+		if (fread(data.data(), 1, data.size(), file) == data.size()) {
+			memset(memory, 0, size);
+			memcpy(memory, data.data(), std::min(size, data.size()));
+		}
+		fclose(file);
+	}
+
+	// ---- protocol ------------------------------------------------------
+
+	bool handle_command(const Message &message) {
+		std::vector<uint8_t> payload(message.size);
+		if (message.size > 0 && !read_all(client_fd, payload.data(), payload.size())) {
+			return false;
+		}
+		switch (message.command) {
+			case CMD_HELLO:
+				{
+					const uint32_t version = PROTOCOL_VERSION;
+					return reply(CMD_HELLO, STATUS_OK, &version, sizeof(version));
+				}
+			case CMD_SET_OPTION:
+				{
+					const std::string joined(reinterpret_cast<char *>(payload.data()), payload.size());
+					const size_t split = joined.find('\0');
+					if (split == std::string::npos) {
+						return reply_error(CMD_SET_OPTION, "malformed option");
+					}
+					const std::string key = joined.substr(0, split);
+					const std::string value = joined.substr(split + 1);
+					std::lock_guard<std::mutex> lock(options_mutex);
+					if (value.empty()) {
+						option_values.erase(key);
+					} else {
+						option_values[key] = value;
+					}
+					options_dirty.store(true);
+					return reply(CMD_SET_OPTION, STATUS_OK, nullptr, 0);
+				}
+			case CMD_INPUT:
+				if (payload.size() == sizeof(InputState)) {
+					std::lock_guard<std::mutex> lock(input_mutex);
+					memcpy(&input, payload.data(), sizeof(input));
+				}
+				return true;
+			case CMD_GET_FRAME:
+				{
+					std::lock_guard<std::mutex> lock(video_mutex);
+					if (video_rgba.empty() || frame_id == 0) {
+						return reply(CMD_GET_FRAME, STATUS_NO_FRAME, nullptr, 0);
+					}
+					struct FrameHeader {
+						uint32_t frame_id;
+						uint32_t width;
+						uint32_t height;
+					} header = { frame_id, video_width, video_height };
+					Reply reply_header = { CMD_GET_FRAME, STATUS_OK, static_cast<uint32_t>(sizeof(header) + video_rgba.size()) };
+					if (!write_all(client_fd, &reply_header, sizeof(reply_header)) ||
+							!write_all(client_fd, &header, sizeof(header)) ||
+							!write_all(client_fd, video_rgba.data(), video_rgba.size())) {
+						return false;
+					}
+					return true;
+				}
+			case CMD_GET_AUDIO:
+				{
+					std::vector<int16_t> samples;
+					{
+						std::lock_guard<std::mutex> lock(audio_mutex);
+						samples.swap(audio);
+					}
+					return reply(CMD_GET_AUDIO, STATUS_OK, samples.data(), static_cast<uint32_t>(samples.size() * sizeof(int16_t)));
+				}
+			case CMD_GET_INFO:
+				{
+					CoreInfo info = {};
+					info.frames_per_second = fps;
+					info.audio_sample_rate = audio_sample_rate;
+					{
+						std::lock_guard<std::mutex> video_lock(video_mutex);
+						// The last frame's own size, so a caller that reads the
+						// size here and the frame on the next request cannot
+						// disagree with a core that resizes after load.
+						info.width = video_width > 0 ? video_width : base_width;
+						info.height = video_height > 0 ? video_height : base_height;
+						info.frame_id = frame_id;
+					}
+					return reply(CMD_GET_INFO, STATUS_OK, &info, sizeof(info));
+				}
+			case CMD_GET_RUMBLE:
+				{
+					std::lock_guard<std::mutex> lock(rumble_mutex);
+					return reply(CMD_GET_RUMBLE, STATUS_OK, &rumble, sizeof(rumble));
+				}
+			case CMD_LOAD_CORE:
+			case CMD_LOAD_GAME:
+			case CMD_SAVE_STATE:
+			case CMD_RESTORE_STATE:
+			case CMD_SET_PORT_DEVICE:
+			case CMD_STOP:
+			case CMD_QUIT:
+				return enqueue_core_command(message.command, payload);
+			default:
+				return reply_error(message.command, "unknown command");
+		}
+	}
+
+	bool enqueue_core_command(uint32_t p_command, const std::vector<uint8_t> &p_payload) {
+		auto command = std::make_shared<CoreCommand>();
+		command->type = p_command;
+		command->payload = p_payload;
+		auto future = command->result.get_future();
+		{
+			std::lock_guard<std::mutex> lock(command_mutex);
+			core_commands.push_back(command);
+		}
+		command_cv.notify_one();
+		const auto result = future.get();
+		reply(p_command, result.first, result.second.data(), static_cast<uint32_t>(result.second.size()));
+		return p_command != CMD_STOP && p_command != CMD_QUIT;
+	}
+
+	std::pair<int32_t, std::vector<uint8_t>> execute_core_command(uint32_t p_command, const std::vector<uint8_t> &p_payload) {
+		switch (p_command) {
+			case CMD_LOAD_CORE:
+				{
+					const std::string path(reinterpret_cast<const char *>(p_payload.data()), p_payload.size());
+					std::string error;
+					if (!load_core(path, error)) {
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					std::string info = core_name + '\0' + core_version + '\0' + core_extensions;
+					return { STATUS_OK, std::vector<uint8_t>(info.begin(), info.end()) };
+				}
+			case CMD_LOAD_GAME:
+				{
+					const std::string path(reinterpret_cast<const char *>(p_payload.data()), p_payload.size());
+					std::string error;
+					CoreInfo info = {};
+					if (!start_game(path, error, info)) {
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					std::vector<uint8_t> bytes(sizeof(info));
+					memcpy(bytes.data(), &info, sizeof(info));
+					return { STATUS_OK, bytes };
+				}
+			case CMD_SAVE_STATE:
+				{
+					if (!serialize_size || !serialize) {
+						const std::string error = "this core does not support save states";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					const size_t size = serialize_size();
+					if (size == 0) {
+						const std::string error = "the core reported an empty save state";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					std::vector<uint8_t> state(size);
+					if (!serialize(state.data(), size)) {
+						const std::string error = "the core failed to serialize its state";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					return { STATUS_OK, state };
+				}
+			case CMD_RESTORE_STATE:
+				{
+					if (!unserialize) {
+						const std::string error = "this core does not support save states";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					if (!unserialize(p_payload.data(), p_payload.size())) {
+						const std::string error = "the core rejected the save state";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					return { STATUS_OK, {} };
+				}
+			case CMD_SET_PORT_DEVICE:
+				{
+					if (p_payload.size() != sizeof(PortDevice) || !set_controller_port_device) {
+						const std::string error = "malformed port device";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					PortDevice request = {};
+					memcpy(&request, p_payload.data(), sizeof(request));
+					set_controller_port_device(request.port, request.device);
+					return { STATUS_OK, {} };
+				}
+			case CMD_STOP:
+			case CMD_QUIT:
+				close_core();
+				return { STATUS_OK, {} };
+			default:
+				return { STATUS_ERROR, {} };
+		}
+	}
+
+	void emu_loop() {
+		using clock = std::chrono::steady_clock;
+		auto next = clock::now();
+		while (!stop_emu.load()) {
+			std::shared_ptr<CoreCommand> command;
+			{
+				std::unique_lock<std::mutex> lock(command_mutex);
+				auto wait = std::chrono::milliseconds(5);
+				if (game_loaded.load()) {
+					const double frame_seconds = 1.0 / (fps > 0.0 ? fps : 60.0);
+					const auto frame = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(frame_seconds));
+					const auto now = clock::now();
+					if (next > now) {
+						const auto until = std::chrono::duration_cast<std::chrono::milliseconds>(next - now) + std::chrono::milliseconds(1);
+						if (until < wait) {
+							wait = until;
+						}
+					} else {
+						wait = std::chrono::milliseconds(0);
+					}
+				}
+				command_cv.wait_for(lock, wait, [&] { return stop_emu.load() || !core_commands.empty(); });
+				if (!core_commands.empty()) {
+					command = core_commands.front();
+					core_commands.pop_front();
+				}
+			}
+			if (command) {
+				auto result = execute_core_command(command->type, command->payload);
+				command->result.set_value(result);
+				if (command->type == CMD_STOP || command->type == CMD_QUIT) {
+					break;
+				}
+				if (command->type == CMD_LOAD_GAME) {
+					next = clock::now();
+				}
+				continue;
+			}
+			const auto now = clock::now();
+			if (game_loaded.load() && now >= next) {
+				const double frame_seconds = 1.0 / (fps > 0.0 ? fps : 60.0);
+				if (run_core) {
+					run_core();
+				}
+				if (++frames_since_save >= 300) {
+					save_ram();
+					frames_since_save = 0;
+				}
+				next += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(frame_seconds));
+				if (next < now - std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(frame_seconds * 2.0))) {
+					next = now;
+				}
+			}
+		}
+		close_core();
+	}
+
+	int run() {
+		if (!accept_client(30000)) {
+			log_line("no client connected");
+			return 1;
+		}
+		log_line("client connected");
+		emu_thread = std::thread(&Host::emu_loop, this);
+		bool running = true;
+		while (running && !quit_requested.load()) {
+			pollfd entry = { client_fd, POLLIN, 0 };
+			const int ready = poll(&entry, 1, 50);
+			if (ready < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				break;
+			}
+			if (ready == 0) {
+				continue;
+			}
+			if (entry.revents & (POLLIN | POLLHUP | POLLERR)) {
+				Message message = {};
+				if (!read_all(client_fd, &message, sizeof(message))) {
+					break;
+				}
+				if (message.size > MAX_MESSAGE_SIZE) {
+					log_line("message too large: %u", message.size);
+					break;
+				}
+				if (!handle_command(message)) {
+					running = false;
+					break;
+				}
+			}
+		}
+		stop_emu.store(true);
+		command_cv.notify_all();
+		if (emu_thread.joinable()) {
+			emu_thread.join();
+		}
+		if (client_fd >= 0) {
+			close(client_fd);
+		}
+		if (listen_fd >= 0) {
+			close(listen_fd);
+		}
+		if (!socket_path.empty()) {
+			unlink(socket_path.c_str());
+		}
+		return 0;
+	}
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+	std::string socket_path;
+	Host host;
+	for (int i = 1; i < argc; i++) {
+		const std::string arg = argv[i];
+		if (arg == "--socket" && i + 1 < argc) {
+			socket_path = argv[++i];
+		} else if (arg == "--system-dir" && i + 1 < argc) {
+			host.system_directory = argv[++i];
+		} else if (arg == "--save-dir" && i + 1 < argc) {
+			host.save_directory = argv[++i];
+		} else if (arg == "--log-file" && i + 1 < argc) {
+			const char *log_path = argv[++i];
+			if (FILE *file = freopen(log_path, "a", stderr)) {
+				setvbuf(file, nullptr, _IONBF, 0);
+			}
+		}
+	}
+	if (socket_path.empty()) {
+		log_line("usage: %s --socket PATH [--system-dir DIR] [--save-dir DIR]", argv[0]);
+		return 2;
+	}
+	if (host.system_directory.empty()) {
+		host.system_directory = ".";
+	}
+	if (host.save_directory.empty()) {
+		host.save_directory = ".";
+	}
+	mkdir(host.system_directory.c_str(), 0755);
+	mkdir(host.save_directory.c_str(), 0755);
+	g_host = &host;
+	if (!host.open_socket(socket_path.c_str())) {
+		return 1;
+	}
+	return host.run();
+}
