@@ -113,7 +113,11 @@ class LibretroSession : public RefCounted {
 	mutable std::mutex input_mutex;
 	mutable std::mutex output_mutex;
 	std::vector<uint8_t> video_rgba;
-	std::vector<int16_t> audio_samples;
+	// The core produces a frame's audio in a burst; the frontend drains it at
+	// its own cadence. A ring decouples both without losing or repeating
+	// samples when the core runs heavy.
+	std::deque<int16_t> audio_ring;
+	mutable std::mutex audio_mutex;
 	static constexpr unsigned MAX_PLAYERS = 4;
 	// One RetroPad state per multiplayer port. GDScript routes the held
 	// pad (or a future network source) into its cabled port; the core

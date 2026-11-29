@@ -655,10 +655,6 @@ void LibretroSession::run_frame() {
 		return;
 	}
 	{
-		std::lock_guard<std::mutex> lock(output_mutex);
-		audio_samples.clear();
-	}
-	{
 		ActiveSessionScope active_scope(this);
 		run_core();
 	}
@@ -694,7 +690,10 @@ void LibretroSession::stop() {
 	{
 		std::lock_guard<std::mutex> lock(output_mutex);
 		video_rgba.clear();
-		audio_samples.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(audio_mutex);
+		audio_ring.clear();
 	}
 	video_width = 0;
 	video_height = 0;
@@ -789,6 +788,10 @@ namespace {
 // gives up on it. Healthy cores return in microseconds; the value only bounds
 // a core that would otherwise freeze the whole app.
 constexpr int CONTEXT_DESTROY_TIMEOUT_MS = 500;
+
+// 0.5 s of stereo audio at 48 kHz. The ring only fills when the render loop
+// stalls; past it the oldest samples are dropped so latency stays bounded.
+constexpr size_t AUDIO_RING_MAX_SAMPLES = 48000;
 
 std::mutex &context_destroy_mutex() {
 	static std::mutex *mutex = new std::mutex();
@@ -1156,17 +1159,17 @@ PackedByteArray LibretroSession::get_video_frame() const {
 }
 
 PackedVector2Array LibretroSession::get_audio_buffer() {
-	std::lock_guard<std::mutex> lock(output_mutex);
+	std::lock_guard<std::mutex> lock(audio_mutex);
 	PackedVector2Array result;
-	const int frame_count = static_cast<int>(audio_samples.size() / 2);
+	const int frame_count = static_cast<int>(audio_ring.size() / 2);
 	result.resize(frame_count);
 	Vector2 *output = result.ptrw();
 	for (int index = 0; index < frame_count; index++) {
 		output[index] = Vector2(
-				static_cast<float>(audio_samples[index * 2]) / 32768.0f,
-				static_cast<float>(audio_samples[index * 2 + 1]) / 32768.0f);
+				static_cast<float>(audio_ring[index * 2]) / 32768.0f,
+				static_cast<float>(audio_ring[index * 2 + 1]) / 32768.0f);
 	}
-	audio_samples.clear();
+	audio_ring.clear();
 	return result;
 }
 
@@ -1655,9 +1658,13 @@ void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsig
 }
 
 void LibretroSession::_receive_audio(int16_t p_left, int16_t p_right) {
-	std::lock_guard<std::mutex> lock(output_mutex);
-	audio_samples.push_back(p_left);
-	audio_samples.push_back(p_right);
+	std::lock_guard<std::mutex> lock(audio_mutex);
+	audio_ring.push_back(p_left);
+	audio_ring.push_back(p_right);
+	if (audio_ring.size() > AUDIO_RING_MAX_SAMPLES) {
+		audio_ring.erase(audio_ring.begin(),
+				audio_ring.begin() + (audio_ring.size() - AUDIO_RING_MAX_SAMPLES));
+	}
 }
 
 void LibretroSession::_receive_audio_batch(const int16_t *p_data, size_t p_frames) {
@@ -1685,8 +1692,12 @@ void LibretroSession::_receive_audio_batch(const int16_t *p_data, size_t p_frame
 				audio_trace_nonzero = false;
 			}
 		}
-		std::lock_guard<std::mutex> lock(output_mutex);
-		audio_samples.insert(audio_samples.end(), p_data, p_data + p_frames * 2);
+		std::lock_guard<std::mutex> lock(audio_mutex);
+		audio_ring.insert(audio_ring.end(), p_data, p_data + p_frames * 2);
+		if (audio_ring.size() > AUDIO_RING_MAX_SAMPLES) {
+			audio_ring.erase(audio_ring.begin(),
+					audio_ring.begin() + (audio_ring.size() - AUDIO_RING_MAX_SAMPLES));
+		}
 	}
 }
 
