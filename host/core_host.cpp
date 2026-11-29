@@ -20,6 +20,7 @@
 #include <cstring>
 #include <csignal>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -64,6 +65,38 @@ void log_line(const char *format, ...) {
 	va_end(args);
 	fflush(stderr);
 }
+
+// A crashing core kills only this helper, so the helper must say where it
+// died: SIGSEGV inside a core leaves nothing else behind.
+void crash_signal(int sig) {
+	void *frames[64];
+	const int count = backtrace(frames, 64);
+	log_line("fatal signal %d; backtrace (%d frames):", sig, count);
+	for (int index = 0; index < count; index++) {
+		Dl_info info = {};
+		const char *name = "?";
+		if (dladdr(frames[index], &info) != 0 && info.dli_sname != nullptr) {
+			name = info.dli_sname;
+		}
+		log_line("  #%d %p %s", index, frames[index], name);
+	}
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+// Bisecting a core that dies without a usable signal handler: set
+// ROOMSVR_HOST_TRACE=1 in the game's environment to log each start step.
+bool trace_enabled() {
+	static const bool enabled = getenv("ROOMSVR_HOST_TRACE") != nullptr;
+	return enabled;
+}
+
+void install_crash_handlers() {
+	for (int sig : { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE }) {
+		signal(sig, crash_signal);
+	}
+}
+
 
 struct Host {
 	// The frontend hands the host one end of a socketpair created before
@@ -442,6 +475,9 @@ struct Host {
 	}
 
 	void receive_video(const void *data, unsigned width, unsigned height, size_t pitch) {
+		if (trace_enabled()) {
+			log_line("trace: video cb data=%p %ux%u", data, width, height);
+		}
 		std::lock_guard<std::mutex> lock(video_mutex);
 		if (data == RETRO_HW_FRAME_BUFFER_VALID) {
 			std::string error;
@@ -505,6 +541,9 @@ struct Host {
 	}
 
 	void receive_audio(const int16_t *data, size_t frames) {
+		if (trace_enabled()) {
+			log_line("trace: audio cb %zu frames", frames);
+		}
 		std::lock_guard<std::mutex> lock(audio_mutex);
 		audio.insert(audio.end(), data, data + frames * 2);
 		if (audio.size() > AUDIO_RING_MAX_SAMPLES) {
@@ -742,6 +781,27 @@ struct Host {
 			return false;
 		}
 		game_loaded = true;
+		if (trace_enabled()) {
+			log_line("trace: load_game returned");
+		}
+		// Plug the pads before the core's render context exists: the
+		// in-process session has always done it in this order, and a core
+		// that rebuilds its input descriptors on a port change (Dolphin)
+		// must see the same state there.
+		if (set_controller_port_device) {
+			for (unsigned port = 0; port < 4; port++) {
+				if (trace_enabled()) {
+					log_line("trace: port %u <- JOYPAD begin", port);
+				}
+				set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+				if (trace_enabled()) {
+					log_line("trace: port %u <- JOYPAD done", port);
+				}
+			}
+		}
+		if (trace_enabled()) {
+			log_line("trace: hw begin (negotiation=%d)", has_negotiation ? 1 : 0);
+		}
 		if (hw_requested) {
 			if (has_negotiation) {
 				std::string device_error;
@@ -751,8 +811,17 @@ struct Host {
 			}
 			hw_started = true;
 			if (hw_render.context_reset) {
+				if (trace_enabled()) {
+					log_line("trace: context_reset begin");
+				}
 				hw_render.context_reset();
+				if (trace_enabled()) {
+					log_line("trace: context_reset done");
+				}
 			}
+		}
+		if (trace_enabled()) {
+			log_line("trace: av_info begin");
 		}
 		retro_system_av_info av = {};
 		get_system_av_info(&av);
@@ -760,10 +829,8 @@ struct Host {
 		base_height = av.geometry.base_height;
 		fps = av.timing.fps > 0.0 ? av.timing.fps : 60.0;
 		audio_sample_rate = av.timing.sample_rate > 0.0 ? av.timing.sample_rate : 48000.0;
-		if (set_controller_port_device) {
-			for (unsigned port = 0; port < 4; port++) {
-				set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
-			}
+		if (trace_enabled()) {
+			log_line("trace: start_game done (%ux%u %.2f fps)", base_width, base_height, fps);
 		}
 		out.frames_per_second = fps;
 		out.audio_sample_rate = audio_sample_rate;
@@ -1062,7 +1129,13 @@ struct Host {
 			if (game_loaded.load() && now >= next) {
 				const double frame_seconds = 1.0 / (fps > 0.0 ? fps : 60.0);
 				if (run_core) {
+					if (trace_enabled()) {
+						log_line("trace: run_core begin");
+					}
 					run_core();
+					if (trace_enabled()) {
+						log_line("trace: run_core done");
+					}
 				}
 				if (++frames_since_save >= 300) {
 					save_ram();
@@ -1156,6 +1229,7 @@ int main(int argc, char **argv) {
 	// The game owns the other end: a write after it exits must fail the call,
 	// not kill the host before it can release the core.
 	signal(SIGPIPE, SIG_IGN);
+	install_crash_handlers();
 	if (!host.attach_fd(client_fd)) {
 		return 1;
 	}

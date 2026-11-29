@@ -182,7 +182,9 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 	auto write_all = [&](const void *data, size_t size) {
 		const auto *bytes = static_cast<const uint8_t *>(data);
 		while (size > 0) {
-			const ssize_t written = ::write(socket_fd, bytes, size);
+			// MSG_NOSIGNAL: a host that died (a core crash) must fail the
+			// request, never kill the game with SIGPIPE.
+			const ssize_t written = ::send(socket_fd, bytes, size, MSG_NOSIGNAL);
 			if (written <= 0) {
 				return false;
 			}
