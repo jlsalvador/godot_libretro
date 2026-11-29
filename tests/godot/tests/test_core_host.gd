@@ -53,5 +53,78 @@ func _run_test() -> void:
 	if not alive_before or alive_after:
 		_fail("the host lifetime is wrong: %s -> %s" % [alive_before, alive_after])
 		return
-	print("Core host client passed: %d frames, %d audio frames." % [frames, audio_frames])
+
+	# Asynchronous start: begin_load returns at once and the host reports by
+	# signal, so the game never waits for fork, dlopen or the core's init.
+	var async_client := CoreHostClient.new()
+	async_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	async_client.set_system_directory(system_directory)
+	async_client.set_save_directory(save_directory)
+	var finished: Array = []
+	async_client.load_finished.connect(func(ok: bool) -> void: finished.append(ok))
+	var begin_started := Time.get_ticks_usec()
+	if not async_client.begin_load(core_path):
+		_fail("begin_load: " + async_client.get_last_error())
+		return
+	var begin_us := Time.get_ticks_usec() - begin_started
+	if begin_us > 20000:
+		_fail("begin_load blocked for %d us." % begin_us)
+		return
+	var async_deadline := Time.get_ticks_msec() + 5000
+	while finished.is_empty() and Time.get_ticks_msec() < async_deadline:
+		await process_frame
+	if finished.is_empty():
+		_fail("begin_load never reported the finished load.")
+		return
+	if not finished[0]:
+		_fail("begin_load failed: " + async_client.get_last_error())
+		return
+	if async_client.get_load_state() != CoreHostClient.LOAD_READY:
+		_fail("begin_load ended in state %d." % async_client.get_load_state())
+		return
+	async_client.stop()
+	if async_client.is_alive():
+		_fail("stop should kill the asynchronously loaded host.")
+		return
+
+	# A failed asynchronous load reports it instead of throwing.
+	var failed_client := CoreHostClient.new()
+	failed_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	failed_client.set_system_directory(system_directory)
+	failed_client.set_save_directory(save_directory)
+	var failed_results: Array = []
+	failed_client.load_finished.connect(func(ok: bool) -> void: failed_results.append(ok))
+	if not failed_client.begin_load(ProjectSettings.globalize_path("res://build/libretro/%s/missing_libretro.so" % Engine.get_architecture_name())):
+		_fail("begin_load should accept the request and report the failure later.")
+		return
+	var failed_deadline := Time.get_ticks_msec() + 5000
+	while failed_results.is_empty() and Time.get_ticks_msec() < failed_deadline:
+		await process_frame
+	if failed_results.is_empty() or failed_results[0]:
+		_fail("A missing core must report a failed load.")
+		return
+	if failed_client.get_load_state() != CoreHostClient.LOAD_FAILED:
+		_fail("A missing core ended in state %d." % failed_client.get_load_state())
+		return
+	failed_client.stop()
+
+	# Stopping while a load runs returns promptly and leaves nothing behind.
+	var cancel_client := CoreHostClient.new()
+	cancel_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	cancel_client.set_system_directory(system_directory)
+	cancel_client.set_save_directory(save_directory)
+	if not cancel_client.begin_load(core_path):
+		_fail("cancel: begin_load: " + cancel_client.get_last_error())
+		return
+	var cancel_started := Time.get_ticks_msec()
+	cancel_client.stop()
+	var cancel_ms := Time.get_ticks_msec() - cancel_started
+	if cancel_client.is_alive() or cancel_client.get_load_state() != CoreHostClient.LOAD_IDLE:
+		_fail("stop during a load left the host or the load state behind.")
+		return
+	if cancel_ms > 1000:
+		_fail("stop during a load took %d ms." % cancel_ms)
+		return
+
+	print("Core host client passed: %d frames, %d audio frames, begin_load %d us." % [frames, audio_frames, begin_us])
 	quit(0)

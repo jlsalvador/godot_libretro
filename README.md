@@ -69,9 +69,17 @@ clean` keeps, and CI enables it the same way.
 The extension can run a core in a separate process instead of inside the
 Godot process. `CoreHostClient` launches `godot_libretro` (shipped
 in the addon under `.bin/linux/<arch>/`), sends the core and content paths,
-and streams frames, audio and input over a local socket. The host owns the
+and streams frames, audio and input over a socketpair the client creates
+before spawning: the descriptor is connected by construction, so there is
+no socket path, bind, listen or connect to wait for. The host owns the
 core for its whole lifetime: a crash or a hung teardown kills only that
 helper, and the client reports it and can start another one.
+
+Starting is asynchronous: `begin_load(core)` and `begin_load_game(rom)`
+return at once and `load_finished(ok)` is emitted on the main thread when
+the core or the content is ready or rejected, so a slow `dlopen` or Vulkan
+init never stalls a frame. `load_core()`/`load_game()` keep the blocking
+contract by waiting on the same worker, for tests and tools.
 
 The addon ships an `EditorExportPlugin` (`plugin.cfg` / `export_plugin.gd`):
 enable it once in Project Settings › Plugins, and an export copies the host

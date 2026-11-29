@@ -11,7 +11,6 @@
 #include <vector>
 
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -21,22 +20,35 @@ using namespace godot_libretro_host;
 
 namespace {
 
-int connect_socket(const std::string &path, int attempts) {
-	for (int attempt = 0; attempt < attempts; attempt++) {
-		const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0) {
-			return -1;
-		}
-		sockaddr_un address = {};
-		address.sun_family = AF_UNIX;
-		strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
-		if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
-			return fd;
-		}
-		close(fd);
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+// One end of a socketpair, inherited by the host before exec: connected by
+// construction, so there is nothing to connect to or wait for.
+int spawn_host(const std::string &host_path, const std::string &system_dir, const std::string &save_dir, pid_t &child) {
+	int fds[2] = { -1, -1 };
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+		return -1;
 	}
-	return -1;
+	child = fork();
+	if (child < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return -1;
+	}
+	if (child == 0) {
+		// Keep fd 3 as the host end; close the other copy, and never close
+		// the descriptor we just placed on 3.
+		if (fds[1] != 3) {
+			dup2(fds[1], 3);
+			close(fds[1]);
+		}
+		if (fds[0] != 3) {
+			close(fds[0]);
+		}
+		execl(host_path.c_str(), host_path.c_str(), "--fd", "3",
+				"--system-dir", system_dir.c_str(), "--save-dir", save_dir.c_str(), static_cast<char *>(nullptr));
+		_exit(127);
+	}
+	close(fds[1]);
+	return fds[0];
 }
 
 bool write_all(int fd, const void *data, size_t size) {
@@ -101,16 +113,8 @@ int main(int argc, char **argv) {
 	const std::string system_dir = argv[4];
 	const std::string save_dir = argv[5];
 	const int wanted_frames = argc > 6 ? atoi(argv[6]) : 120;
-	char socket_path[128];
-	snprintf(socket_path, sizeof(socket_path), "/tmp/godot_libretro-probe-%d.sock", getpid());
-
-	const pid_t child = fork();
-	if (child == 0) {
-		execl(host_path.c_str(), host_path.c_str(), "--socket", socket_path,
-				"--system-dir", system_dir.c_str(), "--save-dir", save_dir.c_str(), static_cast<char *>(nullptr));
-		_exit(127);
-	}
-	const int fd = connect_socket(socket_path, 50);
+	pid_t child = -1;
+	const int fd = spawn_host(host_path, system_dir, save_dir, child);
 	if (fd < 0) {
 		fprintf(stderr, "probe: could not connect to the host\n");
 		kill(child, SIGKILL);

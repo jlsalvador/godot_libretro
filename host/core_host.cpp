@@ -1,9 +1,9 @@
 // godot_libretro core host: a small, Godot-free Libretro frontend.
 //
-// It loads one core/game, runs it on its own clock, answers a line-framed
-// request/response protocol on a Unix socket, and exits when the client asks
-// it to stop. Keeping the core in this process is what lets a crashing or
-// hanging core be killed without taking the game down.
+// It loads one core/game, runs it on its own clock, answers a request/response
+// protocol on the socketpair descriptor the frontend hands it at spawn, and
+// exits when the client asks it to stop. Keeping the core in this process is
+// what lets a crashing or hanging core be killed without taking the game down.
 
 #include <atomic>
 #include <cerrno>
@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <dlfcn.h>
 #include <filesystem>
 #include <map>
@@ -28,9 +29,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include <libretro.h>
@@ -67,9 +66,9 @@ void log_line(const char *format, ...) {
 }
 
 struct Host {
-	int listen_fd = -1;
+	// The frontend hands the host one end of a socketpair created before
+	// fork: connected by construction, so there is nothing to listen for.
 	int client_fd = -1;
-	std::string socket_path;
 	std::string system_directory;
 	std::string save_directory;
 	std::string core_path;
@@ -599,39 +598,13 @@ struct Host {
 		return reply(command, STATUS_ERROR, message.data(), static_cast<uint32_t>(message.size()));
 	}
 
-	bool open_socket(const char *path) {
-		socket_path = path;
-		unlink(socket_path.c_str());
-		listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (listen_fd < 0) {
-			log_line("socket: %s", strerror(errno));
+	bool attach_fd(int fd) {
+		if (fd < 0 || fcntl(fd, F_GETFD) < 0) {
+			log_line("invalid socket descriptor %d", fd);
 			return false;
 		}
-		sockaddr_un address = {};
-		address.sun_family = AF_UNIX;
-		if (socket_path.size() >= sizeof(address.sun_path)) {
-			log_line("socket path too long");
-			close(listen_fd);
-			return false;
-		}
-		strncpy(address.sun_path, socket_path.c_str(), sizeof(address.sun_path) - 1);
-		if (bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || listen(listen_fd, 1) != 0) {
-			log_line("bind/listen: %s", strerror(errno));
-			close(listen_fd);
-			return false;
-		}
-		log_line("listening on %s", socket_path.c_str());
+		client_fd = fd;
 		return true;
-	}
-
-	bool accept_client(int timeout_ms) {
-		pollfd entry = { listen_fd, POLLIN, 0 };
-		const int ready = poll(&entry, 1, timeout_ms);
-		if (ready <= 0) {
-			return false;
-		}
-		client_fd = accept(listen_fd, nullptr, nullptr);
-		return client_fd >= 0;
 	}
 
 	// ---- core ----------------------------------------------------------
@@ -1105,10 +1078,6 @@ struct Host {
 	}
 
 	int run() {
-		if (!accept_client(30000)) {
-			log_line("no client connected");
-			return 1;
-		}
 		log_line("client connected");
 		emu_thread = std::thread(&Host::emu_loop, this);
 		bool running = true;
@@ -1147,12 +1116,6 @@ struct Host {
 		if (client_fd >= 0) {
 			close(client_fd);
 		}
-		if (listen_fd >= 0) {
-			close(listen_fd);
-		}
-		if (!socket_path.empty()) {
-			unlink(socket_path.c_str());
-		}
 		return 0;
 	}
 };
@@ -1160,12 +1123,12 @@ struct Host {
 } // namespace
 
 int main(int argc, char **argv) {
-	std::string socket_path;
+	int client_fd = -1;
 	Host host;
 	for (int i = 1; i < argc; i++) {
 		const std::string arg = argv[i];
-		if (arg == "--socket" && i + 1 < argc) {
-			socket_path = argv[++i];
+		if (arg == "--fd" && i + 1 < argc) {
+			client_fd = atoi(argv[++i]);
 		} else if (arg == "--system-dir" && i + 1 < argc) {
 			host.system_directory = argv[++i];
 		} else if (arg == "--save-dir" && i + 1 < argc) {
@@ -1177,8 +1140,8 @@ int main(int argc, char **argv) {
 			}
 		}
 	}
-	if (socket_path.empty()) {
-		log_line("usage: %s --socket PATH [--system-dir DIR] [--save-dir DIR]", argv[0]);
+	if (client_fd < 0) {
+		log_line("usage: %s --fd N [--system-dir DIR] [--save-dir DIR]", argv[0]);
 		return 2;
 	}
 	if (host.system_directory.empty()) {
@@ -1190,7 +1153,10 @@ int main(int argc, char **argv) {
 	mkdir(host.system_directory.c_str(), 0755);
 	mkdir(host.save_directory.c_str(), 0755);
 	g_host = &host;
-	if (!host.open_socket(socket_path.c_str())) {
+	// The game owns the other end: a write after it exits must fail the call,
+	// not kill the host before it can release the core.
+	signal(SIGPIPE, SIG_IGN);
+	if (!host.attach_fd(client_fd)) {
 		return 1;
 	}
 	return host.run();

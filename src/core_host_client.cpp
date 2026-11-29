@@ -4,11 +4,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -23,8 +21,12 @@
 using namespace godot;
 using namespace godot_libretro_host;
 
+extern char **environ;
+
 namespace {
-std::atomic<uint32_t> socket_counter{0};
+// The host reads and writes the child end of the socketpair the client
+// creates before fork: no path, no bind, no listen, no connect to poll.
+constexpr int HOST_FD = 3;
 }
 
 CoreHostClient::~CoreHostClient() {
@@ -35,6 +37,9 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_host_path", "path"), &CoreHostClient::set_host_path);
 	ClassDB::bind_method(D_METHOD("set_system_directory", "path"), &CoreHostClient::set_system_directory);
 	ClassDB::bind_method(D_METHOD("set_save_directory", "path"), &CoreHostClient::set_save_directory);
+	ClassDB::bind_method(D_METHOD("begin_load", "path"), &CoreHostClient::begin_load);
+	ClassDB::bind_method(D_METHOD("begin_load_game", "path"), &CoreHostClient::begin_load_game);
+	ClassDB::bind_method(D_METHOD("get_load_state"), &CoreHostClient::get_load_state);
 	ClassDB::bind_method(D_METHOD("load_core", "path"), &CoreHostClient::load_core);
 	ClassDB::bind_method(D_METHOD("set_core_option", "key", "value"), &CoreHostClient::set_core_option);
 	ClassDB::bind_method(D_METHOD("load_game", "path"), &CoreHostClient::load_game);
@@ -60,6 +65,13 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_core_version"), &CoreHostClient::get_core_version);
 	ClassDB::bind_method(D_METHOD("get_core_extensions"), &CoreHostClient::get_core_extensions);
 	ClassDB::bind_method(D_METHOD("get_last_error"), &CoreHostClient::get_last_error);
+	ClassDB::bind_method(D_METHOD("_emit_load_finished"), &CoreHostClient::_emit_load_finished);
+	ADD_SIGNAL(MethodInfo("load_finished", PropertyInfo(Variant::BOOL, "ok")));
+	BIND_CONSTANT(LOAD_IDLE);
+	BIND_CONSTANT(LOAD_CORE);
+	BIND_CONSTANT(LOAD_GAME);
+	BIND_CONSTANT(LOAD_READY);
+	BIND_CONSTANT(LOAD_FAILED);
 }
 
 void CoreHostClient::set_host_path(const String &p_path) {
@@ -78,83 +90,88 @@ void CoreHostClient::set_error(const std::string &p_error) {
 	last_error = p_error;
 }
 
-std::string CoreHostClient::socket_path_for() {
-	const uint32_t counter = socket_counter.fetch_add(1);
-	return "/tmp/godot_libretro-host-" + std::to_string(getpid()) + "-" + std::to_string(counter) + ".sock";
-}
-
-bool CoreHostClient::spawn_host() {
-	if (host_path.empty()) {
-		// Transparent default: the addon's export plugin puts the host beside
-		// the executable; an editor run has it in the addon tree.
-		const String beside = String(OS::get_singleton()->get_executable_path().get_base_dir()).path_join("godot_libretro");
-		if (FileAccess::file_exists(beside)) {
-			host_path = beside.utf8().get_data();
-		} else if (OS::get_singleton()->has_feature("editor")) {
-			const String addon = ProjectSettings::get_singleton()->globalize_path(
-					String("res://addons/godot_libretro/.bin/linux/")
-							.path_join(Engine::get_singleton()->get_architecture_name())
-							.path_join("godot_libretro"));
-			if (FileAccess::file_exists(addon)) {
-				host_path = addon.utf8().get_data();
-			}
+bool CoreHostClient::resolve_host_path() {
+	if (!host_path.empty()) {
+		return true;
+	}
+	// Transparent default: the addon's export plugin puts the host beside
+	// the executable; an editor run has it in the addon tree.
+	const String beside = String(OS::get_singleton()->get_executable_path().get_base_dir()).path_join("godot_libretro");
+	if (FileAccess::file_exists(beside)) {
+		host_path = beside.utf8().get_data();
+	} else if (OS::get_singleton()->has_feature("editor")) {
+		const String addon = ProjectSettings::get_singleton()->globalize_path(
+				String("res://addons/godot_libretro/.bin/linux/")
+						.path_join(Engine::get_singleton()->get_architecture_name())
+						.path_join("godot_libretro"));
+		if (FileAccess::file_exists(addon)) {
+			host_path = addon.utf8().get_data();
 		}
 	}
 	if (host_path.empty()) {
 		set_error("host path is empty");
 		return false;
 	}
-	socket_path = socket_path_for();
-	unlink(socket_path.c_str());
-	child_pid = fork();
-	if (child_pid < 0) {
-		set_error("could not fork the core host");
-		child_pid = -1;
-		return false;
-	}
-	if (child_pid == 0) {
-		const String log_directory = String(OS::get_singleton()->get_user_data_dir()).path_join("logs");
-		DirAccess::make_dir_recursive_absolute(log_directory);
-		const String log_path = log_directory.path_join("godot_libretro.log");
-		execl(host_path.c_str(), host_path.c_str(), "--socket", socket_path.c_str(),
-				"--system-dir", system_directory.c_str(), "--save-dir", save_directory.c_str(),
-				"--log-file", log_path.utf8().get_data(), static_cast<char *>(nullptr));
-		_exit(127);
-	}
 	return true;
 }
 
-bool CoreHostClient::connect_host() {
-	for (int attempt = 0; attempt < 50; attempt++) {
-		if (child_pid > 0) {
-			int status = 0;
-			if (waitpid(child_pid, &status, WNOHANG) == child_pid) {
-				child_pid = -1;
-				set_error("the core host exited before connecting");
-				return false;
-			}
-		}
-		const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0) {
-			set_error("could not create the host socket");
-			return false;
-		}
-		sockaddr_un address = {};
-		address.sun_family = AF_UNIX;
-		strncpy(address.sun_path, socket_path.c_str(), sizeof(address.sun_path) - 1);
-		if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
-			socket_fd = fd;
-			timeval timeout = { 2, 0 };
-			setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-			setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-			connected = true;
-			return true;
-		}
-		::close(fd);
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+bool CoreHostClient::spawn_host() {
+	if (!resolve_host_path()) {
+		return false;
 	}
-	set_error("could not connect to the core host");
-	return false;
+	int fds[2] = { -1, -1 };
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+		set_error("could not create the host socket");
+		return false;
+	}
+	const String log_directory = String(OS::get_singleton()->get_user_data_dir()).path_join("logs");
+	DirAccess::make_dir_recursive_absolute(log_directory);
+	const String log_path = log_directory.path_join("godot_libretro.log");
+
+	// posix_spawn, not fork: the child execs at once, so copying this
+	// process's page tables first would only add tens of milliseconds to a
+	// start nobody is waiting for.
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	if (fds[1] != HOST_FD) {
+		posix_spawn_file_actions_adddup2(&actions, fds[1], HOST_FD);
+		posix_spawn_file_actions_addclose(&actions, fds[1]);
+	}
+	// dup2 already closed whatever sat on HOST_FD in the child; closing it
+	// again here would close the descriptor we just placed there.
+	if (fds[0] != HOST_FD) {
+		posix_spawn_file_actions_addclose(&actions, fds[0]);
+	}
+	const std::string fd = std::to_string(HOST_FD);
+	const CharString log_utf8 = log_path.utf8();
+	char *argv[] = {
+		const_cast<char *>(host_path.c_str()),
+		const_cast<char *>("--fd"), const_cast<char *>(fd.c_str()),
+		const_cast<char *>("--system-dir"), const_cast<char *>(system_directory.c_str()),
+		const_cast<char *>("--save-dir"), const_cast<char *>(save_directory.c_str()),
+		const_cast<char *>("--log-file"), const_cast<char *>(log_utf8.get_data()),
+		nullptr,
+	};
+	pid_t pid = -1;
+	const int error = posix_spawn(&pid, host_path.c_str(), &actions, nullptr, argv, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	if (error != 0) {
+		close(fds[0]);
+		close(fds[1]);
+		set_error("could not spawn the core host: " + std::string(strerror(error)));
+		return false;
+	}
+	close(fds[1]);
+	{
+		std::lock_guard<std::mutex> lock(host_mutex);
+		child_pid = pid;
+	}
+	socket_fd = fds[0];
+	timeval timeout = { 2, 0 };
+	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+	connected = true;
+	return true;
 }
 
 bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32_t p_size) {
@@ -200,7 +217,9 @@ bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_
 	};
 	Reply reply = {};
 	if (!read_all(&reply, sizeof(reply))) {
-		set_error("the core host did not answer");
+		if (last_error.empty()) {
+			set_error("the core host did not answer");
+		}
 		connected = false;
 		return false;
 	}
@@ -222,33 +241,85 @@ void CoreHostClient::flush_input() {
 	send_message(CMD_INPUT, &input, sizeof(input));
 }
 
-bool CoreHostClient::load_core(const String &p_path) {
-	stop();
-	last_error.clear();
-	core_name.clear();
-	core_version.clear();
-	core_extensions.clear();
-	if (!spawn_host() || !connect_host()) {
-		return false;
+void CoreHostClient::start_worker(LoadState p_state, const std::string &p_path) {
+	load_cancelled.store(false);
+	load_state.store(p_state);
+	worker = std::thread(&CoreHostClient::run_load, this, p_state, p_path);
+}
+
+void CoreHostClient::run_load(LoadState p_state, std::string p_path) {
+	bool ok = false;
+	if (p_state == LOAD_CORE) {
+		// The spawn waits for exec, and a cold binary or a fork of a large
+		// game process can take tens of milliseconds: it belongs here, never
+		// on the frame the game is drawing.
+		ok = spawn_host();
+		if (ok && load_cancelled.load()) {
+			set_error("the load was cancelled");
+			ok = false;
+		}
+		if (ok) {
+			ok = load_core_on_host(p_path);
+		}
+	} else {
+		ok = load_game_on_host(p_path);
 	}
+	finish_load(ok ? LOAD_READY : LOAD_FAILED);
+}
+
+void CoreHostClient::finish_load(LoadState p_state) {
+	{
+		std::lock_guard<std::mutex> lock(worker_mutex);
+		load_state.store(p_state);
+	}
+	worker_cv.notify_all();
+	// The signal must reach the game on its own thread; emitting it here
+	// would run every handler on this worker.
+	call_deferred("_emit_load_finished");
+}
+
+void CoreHostClient::_emit_load_finished() {
+	emit_signal("load_finished", load_state.load() == LOAD_READY);
+}
+
+int CoreHostClient::get_load_state() const {
+	return static_cast<int>(load_state.load());
+}
+
+void CoreHostClient::join_worker() {
+	if (worker.joinable()) {
+		worker.join();
+	}
+}
+
+bool CoreHostClient::wait_for_load() {
+	std::unique_lock<std::mutex> lock(worker_mutex);
+	worker_cv.wait(lock, [this] {
+		const LoadState state = load_state.load();
+		return state == LOAD_READY || state == LOAD_FAILED || state == LOAD_IDLE;
+	});
+	lock.unlock();
+	join_worker();
+	return load_state.load() == LOAD_READY;
+}
+
+bool CoreHostClient::load_core_on_host(const std::string &p_path) {
 	int32_t status = 0;
 	std::vector<uint8_t> body;
 	if (!request(CMD_HELLO, nullptr, 0, status, body) || status != STATUS_OK) {
 		set_error("the core host rejected the protocol");
-		stop();
 		return false;
 	}
-	const std::string path = p_path.utf8().get_data();
-	if (!request(CMD_LOAD_CORE, path.data(), static_cast<uint32_t>(path.size()), status, body) || status != STATUS_OK) {
+	if (!request(CMD_LOAD_CORE, p_path.data(), static_cast<uint32_t>(p_path.size()), status, body) || status != STATUS_OK) {
 		if (last_error.empty()) {
 			set_error(body.empty() ? "could not load the core" : std::string(reinterpret_cast<char *>(body.data()), body.size()));
 		}
-		stop();
 		return false;
 	}
 	size_t first = 0;
 	std::string fields[3];
-	const std::string info(reinterpret_cast<char *>(body.data()), body.size());
+	const std::string info = body.empty() ? std::string()
+			: std::string(reinterpret_cast<char *>(body.data()), body.size());
 	for (int index = 0; index < 3 && first <= info.size(); index++) {
 		const size_t split = info.find('\0', first);
 		if (split == std::string::npos) {
@@ -270,32 +341,15 @@ bool CoreHostClient::load_core(const String &p_path) {
 	return true;
 }
 
-void CoreHostClient::set_core_option(const String &p_key, const String &p_value) {
-	const std::string key = p_key.utf8().get_data();
-	const std::string value = p_value.utf8().get_data();
-	if (key.empty()) {
-		return;
-	}
-	if (!connected) {
-		pending_options.emplace_back(key, value);
-		return;
-	}
-	const std::string payload = key + '\0' + value;
-	int32_t status = 0;
-	std::vector<uint8_t> body;
-	request(CMD_SET_OPTION, payload.data(), static_cast<uint32_t>(payload.size()), status, body);
-}
-
-bool CoreHostClient::load_game(const String &p_path) {
+bool CoreHostClient::load_game_on_host(const std::string &p_path) {
 	if (!core_loaded || !connected) {
 		set_error("load a core before loading content");
 		return false;
 	}
 	flush_input();
-	const std::string path = p_path.utf8().get_data();
 	int32_t status = 0;
 	std::vector<uint8_t> body;
-	if (!request(CMD_LOAD_GAME, path.data(), static_cast<uint32_t>(path.size()), status, body) || status != STATUS_OK) {
+	if (!request(CMD_LOAD_GAME, p_path.data(), static_cast<uint32_t>(p_path.size()), status, body) || status != STATUS_OK) {
 		if (last_error.empty()) {
 			set_error(body.empty() ? "the core rejected the content" : std::string(reinterpret_cast<char *>(body.data()), body.size()));
 		}
@@ -313,12 +367,84 @@ bool CoreHostClient::load_game(const String &p_path) {
 	return true;
 }
 
+bool CoreHostClient::begin_load(const String &p_path) {
+	stop();
+	last_error.clear();
+	core_name.clear();
+	core_version.clear();
+	core_extensions.clear();
+	start_worker(LOAD_CORE, p_path.utf8().get_data());
+	return true;
+}
+
+bool CoreHostClient::begin_load_game(const String &p_path) {
+	if (!core_loaded || !connected) {
+		set_error("load a core before loading content");
+		return false;
+	}
+	if (worker.joinable()) {
+		join_worker();
+	}
+	if (load_state.load() != LOAD_READY && load_state.load() != LOAD_IDLE) {
+		set_error("a load is already running");
+		return false;
+	}
+	start_worker(LOAD_GAME, p_path.utf8().get_data());
+	return true;
+}
+
+bool CoreHostClient::load_core(const String &p_path) {
+	if (!begin_load(p_path)) {
+		return false;
+	}
+	if (wait_for_load()) {
+		return true;
+	}
+	stop();
+	return false;
+}
+
+void CoreHostClient::set_core_option(const String &p_key, const String &p_value) {
+	const std::string key = p_key.utf8().get_data();
+	const std::string value = p_value.utf8().get_data();
+	if (key.empty()) {
+		return;
+	}
+	if (!connected) {
+		pending_options.emplace_back(key, value);
+		return;
+	}
+	const std::string payload = key + '\0' + value;
+	int32_t status = 0;
+	std::vector<uint8_t> body;
+	request(CMD_SET_OPTION, payload.data(), static_cast<uint32_t>(payload.size()), status, body);
+}
+
+bool CoreHostClient::load_game(const String &p_path) {
+	if (!begin_load_game(p_path)) {
+		return false;
+	}
+	return wait_for_load();
+}
+
 void CoreHostClient::run_frame() {
 	flush_input();
 }
 
 void CoreHostClient::stop() {
-	if (connected) {
+	const bool loading = worker.joinable();
+	if (loading) {
+		// The worker may be blocked on a request; killing the host breaks it
+		// and the load reports failure at once.
+		load_cancelled.store(true);
+		std::lock_guard<std::mutex> lock(host_mutex);
+		if (child_pid > 0) {
+			kill(child_pid, SIGKILL);
+		}
+	}
+	join_worker();
+	load_state.store(LOAD_IDLE);
+	if (!loading && connected && game_loaded) {
 		// A core can hang in its own teardown; do not block the game for the
 		// generic socket timeout, give it a short grace period and kill it.
 		timeval previous = {};
@@ -335,10 +461,6 @@ void CoreHostClient::stop() {
 	}
 	close_socket();
 	kill_host();
-	if (!socket_path.empty()) {
-		unlink(socket_path.c_str());
-	}
-	socket_path.clear();
 	connected = false;
 	core_loaded = false;
 	game_loaded = false;

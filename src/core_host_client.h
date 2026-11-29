@@ -1,7 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <godot_cpp/classes/ref_counted.hpp>
@@ -17,16 +21,35 @@ namespace godot {
 // Client for godot_libretro: owns one helper process and mirrors
 // the LibretroSession surface the game needs. A core crash or a hung stop
 // kills the helper, never the game.
+//
+// Loading never runs on the caller's thread: begin_load()/begin_load_game()
+// hand the work to a worker and return at once, and `load_finished` is
+// emitted (deferred to the main thread) when the core or the content is
+// ready or rejected. load_core()/load_game() keep the blocking contract for
+// tests and tools by waiting on the same worker.
 class CoreHostClient : public RefCounted {
 	GDCLASS(CoreHostClient, RefCounted)
 
 public:
+	// get_load_state() values; the signal only reports success.
+	enum LoadState {
+		LOAD_IDLE = 0,
+		LOAD_CORE = 1,
+		LOAD_GAME = 2,
+		LOAD_READY = 3,
+		LOAD_FAILED = 4,
+	};
+
 	CoreHostClient() = default;
 	~CoreHostClient();
 
 	void set_host_path(const String &p_path);
 	void set_system_directory(const String &p_path);
 	void set_save_directory(const String &p_path);
+
+	bool begin_load(const String &p_path);
+	bool begin_load_game(const String &p_path);
+	int get_load_state() const;
 
 	bool load_core(const String &p_path);
 	void set_core_option(const String &p_key, const String &p_value);
@@ -61,31 +84,46 @@ public:
 
 protected:
 	static void _bind_methods();
+	void _emit_load_finished();
 
 private:
 	bool spawn_host();
-	bool connect_host();
 	bool send_message(uint32_t p_command, const void *p_data, uint32_t p_size);
 	bool request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status, std::vector<uint8_t> &r_body);
 	void flush_input();
 	void kill_host();
 	void close_socket();
 	void set_error(const std::string &p_error);
-	std::string socket_path_for();
+	bool resolve_host_path();
+
+	void start_worker(LoadState p_state, const std::string &p_path);
+	void run_load(LoadState p_state, std::string p_path);
+	bool load_core_on_host(const std::string &p_path);
+	bool load_game_on_host(const std::string &p_path);
+	void finish_load(LoadState p_state);
+	void join_worker();
+	bool wait_for_load();
 
 	std::string host_path;
 	std::string system_directory = ".";
 	std::string save_directory = ".";
-	std::string socket_path;
 	int socket_fd = -1;
 	int child_pid = -1;
-	bool connected = false;
-	bool core_loaded = false;
-	bool game_loaded = false;
+	// Read by the game while the load worker writes them.
+	std::atomic<bool> connected{false};
+	std::atomic<bool> core_loaded{false};
+	std::atomic<bool> game_loaded{false};
 	std::string core_name;
 	std::string core_version;
 	std::string core_extensions;
 	std::string last_error;
+
+	std::thread worker;
+	std::mutex host_mutex;
+	std::mutex worker_mutex;
+	std::condition_variable worker_cv;
+	std::atomic<LoadState> load_state{LOAD_IDLE};
+	std::atomic<bool> load_cancelled{false};
 
 	double frames_per_second = 60.0;
 	double audio_sample_rate = 48000.0;
