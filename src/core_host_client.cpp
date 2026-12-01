@@ -67,6 +67,7 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_core_version"), &CoreHostClient::get_core_version);
 	ClassDB::bind_method(D_METHOD("get_core_extensions"), &CoreHostClient::get_core_extensions);
 	ClassDB::bind_method(D_METHOD("get_core_options"), &CoreHostClient::get_core_options);
+	ClassDB::bind_method(D_METHOD("get_port_devices", "port"), &CoreHostClient::get_port_devices);
 	ClassDB::bind_method(D_METHOD("get_last_error"), &CoreHostClient::get_last_error);
 	ClassDB::bind_method(D_METHOD("_emit_load_finished"), &CoreHostClient::_emit_load_finished);
 	ADD_SIGNAL(MethodInfo("load_finished", PropertyInfo(Variant::BOOL, "ok")));
@@ -808,6 +809,54 @@ Dictionary CoreHostClient::get_core_options() {
 	}
 	return result;
 }
+
+Array CoreHostClient::get_port_devices(int p_port) {
+	Array result;
+	if (!connected) {
+		return result;
+	}
+	const uint32_t port = static_cast<uint32_t>(std::max(0, p_port));
+	int32_t status = 0;
+	std::vector<uint8_t> body;
+	if (!request(CMD_GET_DEVICES, &port, sizeof(port), status, body) || status != STATUS_OK) {
+		return result;
+	}
+	size_t offset = 0;
+	auto read_u32 = [&](uint32_t &r_value) {
+		if (offset + sizeof(r_value) > body.size()) {
+			return false;
+		}
+		memcpy(&r_value, body.data() + offset, sizeof(r_value));
+		offset += sizeof(r_value);
+		return true;
+	};
+	auto read_string = [&](std::string &r_value) {
+		uint32_t size = 0;
+		if (!read_u32(size) || offset + size > body.size()) {
+			return false;
+		}
+		r_value.assign(reinterpret_cast<char *>(body.data() + offset), size);
+		offset += size;
+		return true;
+	};
+	uint32_t count = 0;
+	if (!read_u32(count)) {
+		return result;
+	}
+	for (uint32_t index = 0; index < count; index++) {
+		uint32_t id = 0;
+		std::string label;
+		if (!read_u32(id) || !read_string(label)) {
+			return result;
+		}
+		Dictionary entry;
+		entry["id"] = static_cast<int>(id);
+		entry["label"] = String(label.c_str());
+		result.push_back(entry);
+	}
+	return result;
+}
+
 
 String CoreHostClient::get_core_extensions() const {
 	return String(core_extensions.c_str());

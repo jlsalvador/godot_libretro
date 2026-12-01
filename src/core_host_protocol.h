@@ -31,6 +31,7 @@ enum Command : uint32_t {
 	CMD_SENSOR,
 	CMD_GET_OPTIONS,
 	CMD_POINTER,
+	CMD_GET_DEVICES,
 };
 
 enum Status : int32_t {

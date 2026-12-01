@@ -91,6 +91,17 @@ void retro_set_input_state(retro_input_state_t cb) {
 void retro_init(void) {
   unsigned pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
   environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &pixel_format);
+  /* The devices this port accepts: a menu can offer exactly this list. */
+  static const struct retro_controller_description dummy_types[] = {
+    { "Pad", RETRO_DEVICE_JOYPAD },
+    { "Gun", RETRO_DEVICE_LIGHTGUN },
+    { NULL, 0 },
+  };
+  static const struct retro_controller_info dummy_ports[] = {
+    { dummy_types, 2 }, { dummy_types, 2 }, { dummy_types, 2 }, { dummy_types, 2 },
+    { NULL, 0 },
+  };
+  environment(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)dummy_ports);
   /* The option definitions the tests read back: a numeric value with a
      human label, which is what a v2 core publishes. */
   unsigned options_version = 0;

@@ -143,6 +143,11 @@ class LibretroSession : public RefCounted {
 	// Option maps shared with the core: the caller writes them through
 	// set_core_option(), the core reads them from GET_VARIABLE while it runs.
 	mutable std::mutex options_mutex;
+	struct PortDeviceOption {
+		unsigned id = 0;
+		std::string label;
+	};
+	std::array<std::vector<PortDeviceOption>, MAX_PLAYERS> port_devices = {};
 	struct CoreOptionValue {
 		std::string value;
 		std::string label;
@@ -272,6 +277,7 @@ public:
 	// in the controller's local frame.
 	void set_sensor(int port, const Vector3 &accel, const Vector3 &gyro);
 	void set_pointer(int port, const Vector2 &position, bool pressed);
+	Array get_port_devices(int port) const;
 	void set_controller_port_device(int port, unsigned device);
 	bool get_joypad_button(int port, int button_id) const;
 	float get_analog_axis(int port, int axis) const;

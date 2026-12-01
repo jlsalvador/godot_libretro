@@ -87,6 +87,7 @@ public:
 	// Every option the core published: {key: {"description": String,
 	// "values": PackedStringArray}}. Empty when the core published none.
 	Dictionary get_core_options();
+	Array get_port_devices(int p_port);
 	String get_last_error() const;
 
 protected:

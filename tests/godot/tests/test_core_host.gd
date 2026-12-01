@@ -33,6 +33,13 @@ func _run_test() -> void:
 	if not labels.has("English") or not labels.has("Japanese"):
 		_fail("the host should carry option labels, got %s" % str(labels))
 		return
+	var devices: Array = client.get_port_devices(0)
+	var device_labels: Array = []
+	for device in devices:
+		device_labels.append(str(device.get("label", "")))
+	if not device_labels.has("Pad") or not device_labels.has("Gun"):
+		_fail("the host should carry the core's port devices, got %s" % str(device_labels))
+		return
 	if not client.load_game(rom_path):
 		_fail("load_game: " + client.get_last_error())
 		return

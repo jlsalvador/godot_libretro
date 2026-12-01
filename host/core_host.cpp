@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 #include <csignal>
 #include <dlfcn.h>
@@ -181,6 +182,11 @@ struct Host {
 		std::vector<OptionValue> values;
 	};
 	std::map<std::string, OptionDefinition> option_definitions;
+	struct PortDeviceOption {
+		unsigned id = 0;
+		std::string label;
+	};
+	std::array<std::vector<PortDeviceOption>, 4> port_devices;
 	std::atomic<bool> options_dirty{false};
 
 	std::mutex rumble_mutex;
@@ -454,6 +460,30 @@ struct Host {
 				}
 				return true;
 			}
+			case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
+				if (!data) {
+					return false;
+				}
+				// The core lists the devices each port accepts; the frontend
+				// offers exactly that list on the pad's menu.
+				const auto *info = static_cast<const retro_controller_info *>(data);
+				std::lock_guard<std::mutex> lock(options_mutex);
+				for (unsigned port = 0; port < 4; port++) {
+					if (!info[port].types || info[port].num_types == 0) {
+						break;
+					}
+					auto &devices = port_devices[port];
+					devices.clear();
+					for (unsigned index = 0; index < info[port].num_types; index++) {
+						const retro_controller_description &type = info[port].types[index];
+						if (!type.desc || !type.desc[0]) {
+							continue;
+						}
+						devices.push_back({ type.id, type.desc });
+					}
+				}
+				return true;
+			}
 			case RETRO_ENVIRONMENT_SET_VARIABLES: {
 				if (!data) {
 					return false;
@@ -541,8 +571,6 @@ struct Host {
 					return true;
 				}
 				return false;
-			case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
-				return true;
 			case RETRO_ENVIRONMENT_GET_USERNAME:
 				if (data) {
 					*static_cast<const char **>(data) = "player";
@@ -1092,6 +1120,31 @@ struct Host {
 					}
 					options_dirty.store(true);
 					return reply(CMD_SET_OPTION, STATUS_OK, nullptr, 0);
+				}
+			case CMD_GET_DEVICES:
+				{
+					uint32_t port = 0;
+					if (payload.size() == sizeof(port)) {
+						memcpy(&port, payload.data(), sizeof(port));
+					}
+					auto put_u32 = [](std::vector<uint8_t> &out, uint32_t value) {
+						out.insert(out.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(value));
+					};
+					auto put_string = [&](std::vector<uint8_t> &out, const std::string &value) {
+						put_u32(out, static_cast<uint32_t>(value.size()));
+						out.insert(out.end(), value.begin(), value.end());
+					};
+					std::vector<uint8_t> body;
+					{
+						std::lock_guard<std::mutex> lock(options_mutex);
+						const auto &devices = port < 4 ? port_devices[port] : std::vector<PortDeviceOption>();
+						put_u32(body, static_cast<uint32_t>(devices.size()));
+						for (const auto &device : devices) {
+							put_u32(body, device.id);
+							put_string(body, device.label);
+						}
+					}
+					return reply(CMD_GET_DEVICES, STATUS_OK, body.data(), static_cast<uint32_t>(body.size()));
 				}
 			case CMD_GET_OPTIONS:
 				{

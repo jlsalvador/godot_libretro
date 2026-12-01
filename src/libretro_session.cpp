@@ -241,6 +241,7 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &LibretroSession::set_analog_axis);
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &LibretroSession::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &LibretroSession::set_pointer);
+	ClassDB::bind_method(D_METHOD("get_port_devices", "port"), &LibretroSession::get_port_devices);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &LibretroSession::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("get_joypad_button", "port", "button_id"), &LibretroSession::get_joypad_button);
 	ClassDB::bind_method(D_METHOD("get_analog_axis", "port", "axis"), &LibretroSession::get_analog_axis);
@@ -1282,6 +1283,22 @@ Dictionary LibretroSession::get_core_options() const {
 	return result;
 }
 
+Array LibretroSession::get_port_devices(int p_port) const {
+	Array result;
+	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
+		return result;
+	}
+	std::lock_guard<std::mutex> lock(options_mutex);
+	for (const auto &device : port_devices[p_port]) {
+		Dictionary entry;
+		entry["id"] = static_cast<int>(device.id);
+		entry["label"] = String(device.label.c_str());
+		result.push_back(entry);
+	}
+	return result;
+}
+
+
 PackedByteArray LibretroSession::get_video_frame() const {
 	std::lock_guard<std::mutex> lock(output_mutex);
 	PackedByteArray result;
@@ -1563,6 +1580,30 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			}
 			for (const auto *definition = options->definitions; definition->key; ++definition) {
 				active_session->_store_core_option_v2_definition(definition);
+			}
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
+			if (!p_data) {
+				return false;
+			}
+			// The core lists the devices each port accepts (a pad and a
+			// light gun, say); the menu offers exactly that list.
+			const auto *info = static_cast<const retro_controller_info *>(p_data);
+			std::lock_guard<std::mutex> lock(active_session->options_mutex);
+			for (unsigned port = 0; port < MAX_PLAYERS; port++) {
+				if (!info[port].types || info[port].num_types == 0) {
+					break;
+				}
+				auto &devices = active_session->port_devices[port];
+				devices.clear();
+				for (unsigned index = 0; index < info[port].num_types; index++) {
+					const retro_controller_description &type = info[port].types[index];
+					if (!type.desc || !type.desc[0]) {
+						continue;
+					}
+					devices.push_back({ type.id, type.desc });
+				}
 			}
 			return true;
 		}
