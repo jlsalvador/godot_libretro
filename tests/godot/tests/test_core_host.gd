@@ -27,6 +27,12 @@ func _run_test() -> void:
 	if not client.load_core(core_path):
 		_fail("load_core: " + client.get_last_error())
 		return
+	var options: Dictionary = client.get_core_options()
+	var language: Dictionary = options.get("dummy_language", {})
+	var labels: PackedStringArray = language.get("labels", PackedStringArray())
+	if not labels.has("English") or not labels.has("Japanese"):
+		_fail("the host should carry option labels, got %s" % str(labels))
+		return
 	if not client.load_game(rom_path):
 		_fail("load_game: " + client.get_last_error())
 		return

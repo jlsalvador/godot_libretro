@@ -247,6 +247,7 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("has_rumble_interface"), &LibretroSession::has_rumble_interface);
 	ClassDB::bind_method(D_METHOD("set_core_option", "key", "value"), &LibretroSession::set_core_option);
 	ClassDB::bind_method(D_METHOD("get_core_option", "key"), &LibretroSession::get_core_option);
+	ClassDB::bind_method(D_METHOD("get_core_options"), &LibretroSession::get_core_options);
 	ClassDB::bind_method(D_METHOD("get_video_frame"), &LibretroSession::get_video_frame);
 	ClassDB::bind_method(D_METHOD("get_audio_buffer"), &LibretroSession::get_audio_buffer);
 	ClassDB::bind_method(D_METHOD("get_last_error"), &LibretroSession::get_last_error);
@@ -1172,23 +1173,102 @@ void LibretroSession::_store_core_option_variable(const retro_variable *p_variab
 	if (!p_variable || !p_variable->key || !p_variable->value) {
 		return;
 	}
-	// Format: "Description; default|option|...". The first token wins.
+	// Old frontend path: "Description; value|value|...". Each token is both
+	// the stored value and its label; a core with human labels publishes
+	// them through the option definitions below.
 	const std::string text = p_variable->value;
 	const size_t separator = text.find("; ");
 	if (separator == std::string::npos) {
 		return;
 	}
-	std::string first = text.substr(separator + 2);
-	const size_t pipe = first.find('|');
-	if (pipe != std::string::npos) {
-		first = first.substr(0, pipe);
+	const std::string description = text.substr(0, separator);
+	std::string remaining = text.substr(separator + 2);
+	std::vector<CoreOptionValue> values;
+	size_t start = 0;
+	while (start <= remaining.size()) {
+		const size_t pipe = remaining.find('|', start);
+		std::string value = remaining.substr(start, pipe == std::string::npos ? std::string::npos : pipe - start);
+		value.erase(0, value.find_first_not_of(' '));
+		if (!value.empty()) {
+			value.erase(value.find_last_not_of(' ') + 1);
+			values.push_back({ value, value });
+		}
+		if (pipe == std::string::npos) {
+			break;
+		}
+		start = pipe + 1;
 	}
-	first.erase(0, first.find_first_not_of(' '));
-	first.erase(first.find_last_not_of(' ') + 1);
-	if (!first.empty()) {
-		std::lock_guard<std::mutex> lock(options_mutex);
-		core_option_defaults[p_variable->key] = first;
+	if (values.empty()) {
+		return;
 	}
+	std::lock_guard<std::mutex> lock(options_mutex);
+	core_option_defaults[p_variable->key] = values.front().value;
+	core_option_definitions[p_variable->key] = { description, values };
+}
+
+
+void LibretroSession::_store_core_option_values(const std::string &p_key, const std::string &p_description,
+		const retro_core_option_value *p_values, const char *p_default_value) {
+	if (p_key.empty()) {
+		return;
+	}
+	CoreOptionDefinition definition;
+	definition.description = p_description;
+	for (size_t index = 0; p_values && index < RETRO_NUM_CORE_OPTION_VALUES_MAX && p_values[index].value; index++) {
+		if (!p_values[index].value[0]) {
+			break;
+		}
+		CoreOptionValue value;
+		value.value = p_values[index].value;
+		value.label = p_values[index].label && p_values[index].label[0] ? p_values[index].label : value.value;
+		definition.values.push_back(value);
+	}
+	if (definition.values.empty()) {
+		return;
+	}
+	const std::string default_value = p_default_value && p_default_value[0] ? p_default_value : definition.values.front().value;
+	std::lock_guard<std::mutex> lock(options_mutex);
+	core_option_defaults[p_key] = default_value;
+	core_option_definitions[p_key] = definition;
+}
+
+
+void LibretroSession::_store_core_option_definition(const retro_core_option_definition *p_definition) {
+	if (!p_definition || !p_definition->key) {
+		return;
+	}
+	_store_core_option_values(p_definition->key, p_definition->desc ? p_definition->desc : "",
+			p_definition->values, p_definition->default_value);
+}
+
+
+void LibretroSession::_store_core_option_v2_definition(const retro_core_option_v2_definition *p_definition) {
+	if (!p_definition || !p_definition->key) {
+		return;
+	}
+	_store_core_option_values(p_definition->key, p_definition->desc ? p_definition->desc : "",
+			p_definition->values, p_definition->default_value);
+}
+
+Dictionary LibretroSession::get_core_options() const {
+	std::lock_guard<std::mutex> lock(options_mutex);
+	Dictionary result;
+	for (const auto &entry : core_option_definitions) {
+		Dictionary option;
+		option["description"] = String(entry.second.description.c_str());
+		PackedStringArray values;
+		PackedStringArray labels;
+		for (const auto &value : entry.second.values) {
+			values.push_back(String(value.value.c_str()));
+			labels.push_back(String(value.label.c_str()));
+		}
+		option["values"] = values;
+		option["labels"] = labels;
+		const auto fallback = core_option_defaults.find(entry.first);
+		option["default"] = fallback != core_option_defaults.end() ? String(fallback->second.c_str()) : String();
+		result[String(entry.first.c_str())] = option;
+	}
+	return result;
 }
 
 PackedByteArray LibretroSession::get_video_frame() const {
@@ -1412,6 +1492,67 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			}
 			retro_log_callback *log = static_cast<retro_log_callback *>(p_data);
 			log->log = _log_callback;
+			return true;
+		}
+		case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+			// Offer the v2 definitions: each value carries a label, so a
+			// core with numeric values (a language index, for instance)
+			// still shows words. A core that predates v2 keeps using
+			// SET_VARIABLES.
+			if (p_data) {
+				*static_cast<unsigned *>(p_data) = 2;
+				return true;
+			}
+			return false;
+		case RETRO_ENVIRONMENT_SET_CORE_OPTIONS: {
+			if (!p_data) {
+				return false;
+			}
+			const auto *definitions = static_cast<const retro_core_option_definition *>(p_data);
+			for (; definitions->key; ++definitions) {
+				active_session->_store_core_option_definition(definitions);
+			}
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL: {
+			if (!p_data) {
+				return false;
+			}
+			const auto *intl = static_cast<const retro_core_options_intl *>(p_data);
+			const retro_core_option_definition *definitions = intl->us ? intl->us : intl->local;
+			if (!definitions) {
+				return false;
+			}
+			for (; definitions->key; ++definitions) {
+				active_session->_store_core_option_definition(definitions);
+			}
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: {
+			if (!p_data) {
+				return false;
+			}
+			const auto *options = static_cast<const retro_core_options_v2 *>(p_data);
+			if (!options->definitions) {
+				return false;
+			}
+			for (const auto *definition = options->definitions; definition->key; ++definition) {
+				active_session->_store_core_option_v2_definition(definition);
+			}
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: {
+			if (!p_data) {
+				return false;
+			}
+			const auto *intl = static_cast<const retro_core_options_v2_intl *>(p_data);
+			const retro_core_options_v2 *options = intl->us ? intl->us : intl->local;
+			if (!options || !options->definitions) {
+				return false;
+			}
+			for (const auto *definition = options->definitions; definition->key; ++definition) {
+				active_session->_store_core_option_v2_definition(definition);
+			}
 			return true;
 		}
 		case RETRO_ENVIRONMENT_SET_VARIABLES: {

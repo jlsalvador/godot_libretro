@@ -140,7 +140,16 @@ class LibretroSession : public RefCounted {
 	// Option maps shared with the core: the caller writes them through
 	// set_core_option(), the core reads them from GET_VARIABLE while it runs.
 	mutable std::mutex options_mutex;
+	struct CoreOptionValue {
+		std::string value;
+		std::string label;
+	};
+	struct CoreOptionDefinition {
+		std::string description;
+		std::vector<CoreOptionValue> values;
+	};
 	std::map<std::string, std::string> core_option_defaults;
+	std::map<std::string, CoreOptionDefinition> core_option_definitions;
 	std::map<std::string, std::string> core_option_overrides;
 	// Value last resolved for GET_VARIABLE: a session-owned buffer, so the
 	// pointer handed to the core outlives later option changes.
@@ -218,6 +227,10 @@ class LibretroSession : public RefCounted {
 	void _unregister_callbacks();
 	bool _configure_directories();
 	void _store_core_option_variable(const retro_variable *variable);
+	void _store_core_option_definition(const retro_core_option_definition *definition);
+	void _store_core_option_v2_definition(const retro_core_option_v2_definition *definition);
+	void _store_core_option_values(const std::string &key, const std::string &description,
+			const retro_core_option_value *values, const char *default_value);
 	void _load_save_ram();
 	void _save_save_ram();
 	void _receive_video(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -262,6 +275,9 @@ public:
 	bool has_rumble_interface() const;
 	void set_core_option(const String &key, const String &value);
 	String get_core_option(const String &key) const;
+	// Every option the core published, with its description and allowed
+	// values, so a menu can offer the core's own list (regions, languages).
+	Dictionary get_core_options() const;
 
 	PackedByteArray get_video_frame() const;
 	PackedVector2Array get_audio_buffer();

@@ -83,6 +83,9 @@ public:
 	String get_core_name() const;
 	String get_core_version() const;
 	String get_core_extensions() const;
+	// Every option the core published: {key: {"description": String,
+	// "values": PackedStringArray}}. Empty when the core published none.
+	Dictionary get_core_options();
 	String get_last_error() const;
 
 protected:

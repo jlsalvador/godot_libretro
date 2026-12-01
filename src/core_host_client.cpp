@@ -65,6 +65,7 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_core_name"), &CoreHostClient::get_core_name);
 	ClassDB::bind_method(D_METHOD("get_core_version"), &CoreHostClient::get_core_version);
 	ClassDB::bind_method(D_METHOD("get_core_extensions"), &CoreHostClient::get_core_extensions);
+	ClassDB::bind_method(D_METHOD("get_core_options"), &CoreHostClient::get_core_options);
 	ClassDB::bind_method(D_METHOD("get_last_error"), &CoreHostClient::get_last_error);
 	ClassDB::bind_method(D_METHOD("_emit_load_finished"), &CoreHostClient::_emit_load_finished);
 	ADD_SIGNAL(MethodInfo("load_finished", PropertyInfo(Variant::BOOL, "ok")));
@@ -729,6 +730,67 @@ String CoreHostClient::get_core_name() const {
 
 String CoreHostClient::get_core_version() const {
 	return String(core_version.c_str());
+}
+
+Dictionary CoreHostClient::get_core_options() {
+	Dictionary result;
+	if (!connected) {
+		return result;
+	}
+	int32_t status = 0;
+	std::vector<uint8_t> body;
+	if (!request(CMD_GET_OPTIONS, nullptr, 0, status, body) || status != STATUS_OK) {
+		return result;
+	}
+	size_t offset = 0;
+	auto read_u32 = [&](uint32_t &r_value) {
+		if (offset + sizeof(r_value) > body.size()) {
+			return false;
+		}
+		memcpy(&r_value, body.data() + offset, sizeof(r_value));
+		offset += sizeof(r_value);
+		return true;
+	};
+	auto read_string = [&](std::string &r_value) {
+		uint32_t size = 0;
+		if (!read_u32(size) || offset + size > body.size()) {
+			return false;
+		}
+		r_value.assign(reinterpret_cast<char *>(body.data() + offset), size);
+		offset += size;
+		return true;
+	};
+	uint32_t count = 0;
+	if (!read_u32(count)) {
+		return result;
+	}
+	for (uint32_t index = 0; index < count; index++) {
+		std::string key;
+		std::string description;
+		std::string default_value;
+		uint32_t value_count = 0;
+		if (!read_string(key) || !read_string(description) || !read_string(default_value) || !read_u32(value_count)) {
+			return result;
+		}
+		PackedStringArray values;
+		PackedStringArray labels;
+		for (uint32_t value_index = 0; value_index < value_count; value_index++) {
+			std::string value;
+			std::string label;
+			if (!read_string(value) || !read_string(label)) {
+				return result;
+			}
+			values.push_back(String(value.c_str()));
+			labels.push_back(String(label.c_str()));
+		}
+		Dictionary option;
+		option["description"] = String(description.c_str());
+		option["values"] = values;
+		option["labels"] = labels;
+		option["default"] = String(default_value.c_str());
+		result[String(key.c_str())] = option;
+	}
+	return result;
 }
 
 String CoreHostClient::get_core_extensions() const {

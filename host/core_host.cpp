@@ -168,6 +168,15 @@ struct Host {
 	std::mutex options_mutex;
 	std::map<std::string, std::string> option_defaults;
 	std::map<std::string, std::string> option_values;
+	struct OptionValue {
+		std::string value;
+		std::string label;
+	};
+	struct OptionDefinition {
+		std::string description;
+		std::vector<OptionValue> values;
+	};
+	std::map<std::string, OptionDefinition> option_definitions;
 	std::atomic<bool> options_dirty{false};
 
 	std::mutex rumble_mutex;
@@ -279,6 +288,33 @@ struct Host {
 
 	// ---- runtime -------------------------------------------------------
 
+	// Keeps a definition with one label per value: the label is what a menu
+	// shows, the value is what the core receives.
+	void store_option_values(const std::string &key, const std::string &description,
+			const retro_core_option_value *values, const char *default_value) {
+		if (key.empty()) {
+			return;
+		}
+		OptionDefinition definition;
+		definition.description = description;
+		for (size_t index = 0; values && index < RETRO_NUM_CORE_OPTION_VALUES_MAX && values[index].value; index++) {
+			if (!values[index].value[0]) {
+				break;
+			}
+			OptionValue value;
+			value.value = values[index].value;
+			value.label = values[index].label && values[index].label[0] ? values[index].label : value.value;
+			definition.values.push_back(value);
+		}
+		if (definition.values.empty()) {
+			return;
+		}
+		const std::string fallback = default_value && default_value[0] ? default_value : definition.values.front().value;
+		std::lock_guard<std::mutex> lock(options_mutex);
+		option_defaults[key] = fallback;
+		option_definitions[key] = definition;
+	}
+
 	bool environment(unsigned command, void *data) {
 		switch (command) {
 			case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
@@ -350,6 +386,70 @@ struct Host {
 					return true;
 				}
 				return false;
+			case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+				// v2 definitions carry a label per value; a core with
+				// numeric values (a language index, for instance) then
+				// shows words instead of numbers.
+				if (data) {
+					*static_cast<unsigned *>(data) = 2;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_SET_CORE_OPTIONS: {
+				if (!data) {
+					return false;
+				}
+				const auto *definitions = static_cast<const retro_core_option_definition *>(data);
+				for (; definitions->key; ++definitions) {
+					store_option_values(definitions->key, definitions->desc ? definitions->desc : "",
+							definitions->values, definitions->default_value);
+				}
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL: {
+				if (!data) {
+					return false;
+				}
+				const auto *intl = static_cast<const retro_core_options_intl *>(data);
+				const retro_core_option_definition *definitions = intl->us ? intl->us : intl->local;
+				if (!definitions) {
+					return false;
+				}
+				for (; definitions->key; ++definitions) {
+					store_option_values(definitions->key, definitions->desc ? definitions->desc : "",
+							definitions->values, definitions->default_value);
+				}
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: {
+				if (!data) {
+					return false;
+				}
+				const auto *options = static_cast<const retro_core_options_v2 *>(data);
+				if (!options->definitions) {
+					return false;
+				}
+				for (const auto *definition = options->definitions; definition->key; ++definition) {
+					store_option_values(definition->key, definition->desc ? definition->desc : "",
+							definition->values, definition->default_value);
+				}
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: {
+				if (!data) {
+					return false;
+				}
+				const auto *intl = static_cast<const retro_core_options_v2_intl *>(data);
+				const retro_core_options_v2 *options = intl->us ? intl->us : intl->local;
+				if (!options || !options->definitions) {
+					return false;
+				}
+				for (const auto *definition = options->definitions; definition->key; ++definition) {
+					store_option_values(definition->key, definition->desc ? definition->desc : "",
+							definition->values, definition->default_value);
+				}
+				return true;
+			}
 			case RETRO_ENVIRONMENT_SET_VARIABLES: {
 				if (!data) {
 					return false;
@@ -360,23 +460,33 @@ struct Host {
 					if (!variable->value) {
 						continue;
 					}
-					// "Description; default|other|...": the first token wins.
+					// Old path: "Description; value|value|...", where each
+					// token is both the stored value and its label.
 					const std::string text = variable->value;
 					const size_t separator = text.find(';');
 					if (separator == std::string::npos) {
 						continue;
 					}
-					std::string value = text.substr(separator + 1);
-					const size_t pipe = value.find('|');
-					if (pipe != std::string::npos) {
-						value = value.substr(0, pipe);
+					const std::string description = text.substr(0, separator);
+					const std::string remaining = text.substr(separator + 1);
+					std::vector<OptionValue> values;
+					size_t start = 0;
+					while (start <= remaining.size()) {
+						const size_t pipe = remaining.find('|', start);
+						std::string value = remaining.substr(start, pipe == std::string::npos ? std::string::npos : pipe - start);
+						value.erase(0, value.find_first_not_of(' '));
+						if (!value.empty()) {
+							value.erase(value.find_last_not_of(' ') + 1);
+							values.push_back({ value, value });
+						}
+						if (pipe == std::string::npos) {
+							break;
+						}
+						start = pipe + 1;
 					}
-					value.erase(0, value.find_first_not_of(' '));
-					if (!value.empty() && value.find_last_not_of(' ') != std::string::npos) {
-						value.erase(value.find_last_not_of(' ') + 1);
-					}
-					if (!value.empty()) {
-						option_defaults[variable->key] = value;
+					if (!values.empty()) {
+						option_defaults[variable->key] = values.front().value;
+						option_definitions[variable->key] = { description, values };
 					}
 				}
 				return true;
@@ -968,6 +1078,33 @@ struct Host {
 					}
 					options_dirty.store(true);
 					return reply(CMD_SET_OPTION, STATUS_OK, nullptr, 0);
+				}
+			case CMD_GET_OPTIONS:
+				{
+					auto put_u32 = [](std::vector<uint8_t> &out, uint32_t value) {
+						out.insert(out.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(value));
+					};
+					auto put_string = [&](std::vector<uint8_t> &out, const std::string &value) {
+						put_u32(out, static_cast<uint32_t>(value.size()));
+						out.insert(out.end(), value.begin(), value.end());
+					};
+					std::vector<uint8_t> body;
+					{
+						std::lock_guard<std::mutex> lock(options_mutex);
+						put_u32(body, static_cast<uint32_t>(option_definitions.size()));
+						for (const auto &entry : option_definitions) {
+							put_string(body, entry.first);
+							put_string(body, entry.second.description);
+							const auto fallback = option_defaults.find(entry.first);
+							put_string(body, fallback != option_defaults.end() ? fallback->second : std::string());
+							put_u32(body, static_cast<uint32_t>(entry.second.values.size()));
+							for (const auto &value : entry.second.values) {
+								put_string(body, value.value);
+								put_string(body, value.label);
+							}
+						}
+					}
+					return reply(CMD_GET_OPTIONS, STATUS_OK, body.data(), static_cast<uint32_t>(body.size()));
 				}
 			case CMD_INPUT:
 				if (payload.size() == sizeof(InputState)) {

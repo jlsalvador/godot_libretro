@@ -87,6 +87,22 @@ void retro_set_input_state(retro_input_state_t cb) {
 void retro_init(void) {
   unsigned pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
   environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &pixel_format);
+  /* The option definitions the tests read back: a numeric value with a
+     human label, which is what a v2 core publishes. */
+  unsigned options_version = 0;
+  if (environment(RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &options_version) &&
+      options_version >= 2) {
+    static struct retro_core_option_v2_definition definitions[] = {
+      { "dummy_language", "Language", NULL, "Set the system language.",
+        NULL, NULL,
+        { { "1", "English" }, { "0", "Japanese" }, { "2", "German" },
+          { NULL, NULL } },
+        "1" },
+      { NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL }
+    };
+    struct retro_core_options_v2 options = { NULL, definitions };
+    environment(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &options);
+  }
   environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);
   environment(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log_cb);
   if (environment(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble) &&

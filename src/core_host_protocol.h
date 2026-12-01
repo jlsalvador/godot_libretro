@@ -29,6 +29,7 @@ enum Command : uint32_t {
 	CMD_STOP,
 	CMD_QUIT,
 	CMD_SENSOR,
+	CMD_GET_OPTIONS,
 };
 
 enum Status : int32_t {

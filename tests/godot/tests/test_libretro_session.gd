@@ -22,6 +22,15 @@ func _run_test() -> void:
 		push_error("Libretro core failed to load: %s" % session.get_last_error())
 		quit(1)
 		return
+	var options: Dictionary = session.get_core_options()
+	var language: Dictionary = options.get("dummy_language", {})
+	var labels: PackedStringArray = language.get("labels", PackedStringArray())
+	var values: PackedStringArray = language.get("values", PackedStringArray())
+	if str(language.get("default", "")) != "1" or labels != PackedStringArray(["English", "Japanese", "German"]) or values != PackedStringArray(["1", "0", "2"]):
+		push_error("v2 core options should keep one label per value, got %s / %s." % [values, labels])
+		session.stop()
+		quit(1)
+		return
 	if session.get_save_directory() != save_directory or not DirAccess.dir_exists_absolute(save_directory):
 		push_error("Libretro should create and use its configured save directory.")
 		session.stop()
