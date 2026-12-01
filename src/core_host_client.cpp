@@ -57,6 +57,7 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_audio_sample_rate"), &CoreHostClient::get_audio_sample_rate);
 	ClassDB::bind_method(D_METHOD("set_joypad_button", "port", "button_id", "pressed"), &CoreHostClient::set_joypad_button);
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &CoreHostClient::set_analog_axis);
+	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &CoreHostClient::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &CoreHostClient::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("create_save_state"), &CoreHostClient::create_save_state);
 	ClassDB::bind_method(D_METHOD("restore_save_state", "state"), &CoreHostClient::restore_save_state);
@@ -642,6 +643,22 @@ bool CoreHostClient::set_analog_axis(int p_port, int p_axis_id, float p_value) {
 	input.axes[p_port][p_axis_id] = static_cast<int16_t>(clamped * 32767.0f);
 	input_dirty = true;
 	return true;
+}
+
+void CoreHostClient::set_sensor(int p_port, const Vector3 &p_accel, const Vector3 &p_gyro) {
+	if (p_port < 0 || p_port >= 4 || !connected) {
+		return;
+	}
+	SensorState state = {};
+	state.port = static_cast<uint32_t>(p_port);
+	state.accel[0] = static_cast<float>(p_accel.x);
+	state.accel[1] = static_cast<float>(p_accel.y);
+	state.accel[2] = static_cast<float>(p_accel.z);
+	state.gyro[0] = static_cast<float>(p_gyro.x);
+	state.gyro[1] = static_cast<float>(p_gyro.y);
+	state.gyro[2] = static_cast<float>(p_gyro.z);
+	// Fire and forget: one message per frame, no reply to wait for.
+	send_message(CMD_SENSOR, &state, sizeof(state));
 }
 
 bool CoreHostClient::set_controller_port_device(int p_port, unsigned p_device) {

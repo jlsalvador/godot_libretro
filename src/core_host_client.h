@@ -71,6 +71,9 @@ public:
 
 	bool set_joypad_button(int p_port, int p_button_id, bool p_pressed);
 	bool set_analog_axis(int p_port, int p_axis_id, float p_value);
+	// Acceleration in g (gravity included) and angular velocity in rad/s,
+	// in the controller's local frame.
+	void set_sensor(int p_port, const Vector3 &p_accel, const Vector3 &p_gyro);
 	bool set_controller_port_device(int p_port, unsigned p_device);
 
 	PackedByteArray create_save_state();

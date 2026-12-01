@@ -239,6 +239,7 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("stop"), &LibretroSession::stop);
 	ClassDB::bind_method(D_METHOD("set_joypad_button", "port", "button_id", "pressed"), &LibretroSession::set_joypad_button);
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &LibretroSession::set_analog_axis);
+	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &LibretroSession::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &LibretroSession::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("get_joypad_button", "port", "button_id"), &LibretroSession::get_joypad_button);
 	ClassDB::bind_method(D_METHOD("get_analog_axis", "port", "axis"), &LibretroSession::get_analog_axis);
@@ -1053,6 +1054,48 @@ void LibretroSession::set_analog_axis(int p_port, int p_axis_id, float p_value) 
 	port_axes[p_port][p_axis_id] = static_cast<int16_t>(clamped * 32767.0f);
 }
 
+bool LibretroSession::_set_sensor_state(unsigned p_port, enum retro_sensor_action p_action, unsigned p_rate) {
+	(void)p_rate;
+	if (p_port >= MAX_PLAYERS) {
+		return false;
+	}
+	switch (p_action) {
+		case RETRO_SENSOR_ACCELEROMETER_ENABLE:
+		case RETRO_SENSOR_ACCELEROMETER_DISABLE:
+		case RETRO_SENSOR_GYROSCOPE_ENABLE:
+		case RETRO_SENSOR_GYROSCOPE_DISABLE:
+			return true;
+		default:
+			return false;
+	}
+}
+
+float LibretroSession::_get_sensor_input(unsigned p_port, unsigned p_id) {
+	LibretroSession *session = session_for_callback(__builtin_return_address(0));
+	if (session == nullptr || p_port >= MAX_PLAYERS) {
+		return 0.0f;
+	}
+	std::lock_guard<std::mutex> lock(session->sensor_mutex);
+	switch (p_id) {
+		case RETRO_SENSOR_ACCELEROMETER_X: return session->sensor_accel[p_port][0];
+		case RETRO_SENSOR_ACCELEROMETER_Y: return session->sensor_accel[p_port][1];
+		case RETRO_SENSOR_ACCELEROMETER_Z: return session->sensor_accel[p_port][2];
+		case RETRO_SENSOR_GYROSCOPE_X: return session->sensor_gyro[p_port][0];
+		case RETRO_SENSOR_GYROSCOPE_Y: return session->sensor_gyro[p_port][1];
+		case RETRO_SENSOR_GYROSCOPE_Z: return session->sensor_gyro[p_port][2];
+		default: return 0.0f;
+	}
+}
+
+void LibretroSession::set_sensor(int p_port, const Vector3 &p_accel, const Vector3 &p_gyro) {
+	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(sensor_mutex);
+	sensor_accel[p_port] = { static_cast<float>(p_accel.x), static_cast<float>(p_accel.y), static_cast<float>(p_accel.z) };
+	sensor_gyro[p_port] = { static_cast<float>(p_gyro.x), static_cast<float>(p_gyro.y), static_cast<float>(p_gyro.z) };
+}
+
 void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) {
 	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || controller_port_device == nullptr || !core_initialized) {
@@ -1416,6 +1459,15 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 				return true;
 			}
 			return false;
+		case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE: {
+			if (!p_data) {
+				return false;
+			}
+			auto *interface = static_cast<retro_sensor_interface *>(p_data);
+			interface->set_sensor_state = &LibretroSession::_set_sensor_state;
+			interface->get_sensor_input = &LibretroSession::_get_sensor_input;
+			return true;
+		}
 		case RETRO_ENVIRONMENT_SET_HW_RENDER: {
 			if (!p_data) {
 				return false;

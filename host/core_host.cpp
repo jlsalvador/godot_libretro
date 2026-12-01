@@ -160,6 +160,11 @@ struct Host {
 	std::mutex input_mutex;
 	InputState input = {};
 
+	std::mutex sensor_mutex;
+	float sensor_accel[4][3] = {};
+	float sensor_gyro[4][3] = {};
+	unsigned traced_sensor_frames = 0;
+
 	std::mutex options_mutex;
 	std::map<std::string, std::string> option_defaults;
 	std::map<std::string, std::string> option_values;
@@ -184,6 +189,46 @@ struct Host {
 	std::atomic<bool> stop_emu{false};
 
 	// ---- callbacks -----------------------------------------------------
+
+	static bool RETRO_CALLCONV sensor_set_state_cb(unsigned port, enum retro_sensor_action action, unsigned rate) {
+		(void)rate;
+		if (!g_host || port >= 4) {
+			return false;
+		}
+		switch (action) {
+			case RETRO_SENSOR_ACCELEROMETER_ENABLE:
+				if (trace_enabled()) {
+					log_line("trace: accelerometer enabled on port %u", port);
+				}
+				return true;
+			case RETRO_SENSOR_GYROSCOPE_ENABLE:
+				if (trace_enabled()) {
+					log_line("trace: gyroscope enabled on port %u", port);
+				}
+				return true;
+			case RETRO_SENSOR_ACCELEROMETER_DISABLE:
+			case RETRO_SENSOR_GYROSCOPE_DISABLE:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	static float RETRO_CALLCONV sensor_get_input_cb(unsigned port, unsigned id) {
+		if (!g_host || port >= 4) {
+			return 0.0f;
+		}
+		std::lock_guard<std::mutex> lock(g_host->sensor_mutex);
+		switch (id) {
+			case RETRO_SENSOR_ACCELEROMETER_X: return g_host->sensor_accel[port][0];
+			case RETRO_SENSOR_ACCELEROMETER_Y: return g_host->sensor_accel[port][1];
+			case RETRO_SENSOR_ACCELEROMETER_Z: return g_host->sensor_accel[port][2];
+			case RETRO_SENSOR_GYROSCOPE_X: return g_host->sensor_gyro[port][0];
+			case RETRO_SENSOR_GYROSCOPE_Y: return g_host->sensor_gyro[port][1];
+			case RETRO_SENSOR_GYROSCOPE_Z: return g_host->sensor_gyro[port][2];
+			default: return 0.0f;
+		}
+	}
 
 	static bool environment_cb(unsigned command, void *data) {
 		return g_host && g_host->environment(command, data);
@@ -462,6 +507,14 @@ struct Host {
 					base_height = info->geometry.base_height;
 					fps = info->timing.fps > 0.0 ? info->timing.fps : fps;
 					audio_sample_rate = info->timing.sample_rate > 0.0 ? info->timing.sample_rate : audio_sample_rate;
+					return true;
+				}
+				return false;
+			case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE:
+				if (data) {
+					auto *interface = static_cast<retro_sensor_interface *>(data);
+					interface->set_sensor_state = &Host::sensor_set_state_cb;
+					interface->get_sensor_input = &Host::sensor_get_input_cb;
 					return true;
 				}
 				return false;
@@ -920,6 +973,22 @@ struct Host {
 				if (payload.size() == sizeof(InputState)) {
 					std::lock_guard<std::mutex> lock(input_mutex);
 					memcpy(&input, payload.data(), sizeof(input));
+				}
+				return true;
+			case CMD_SENSOR:
+				if (payload.size() == sizeof(SensorState)) {
+					SensorState state = {};
+					memcpy(&state, payload.data(), sizeof(state));
+					if (state.port < 4) {
+						std::lock_guard<std::mutex> lock(sensor_mutex);
+						memcpy(sensor_accel[state.port], state.accel, sizeof(state.accel));
+						memcpy(sensor_gyro[state.port], state.gyro, sizeof(state.gyro));
+						if (trace_enabled() && (traced_sensor_frames++ % 120) == 0) {
+							log_line("trace: sensor port %u accel %.3f %.3f %.3f gyro %.3f %.3f %.3f",
+									state.port, state.accel[0], state.accel[1], state.accel[2],
+									state.gyro[0], state.gyro[1], state.gyro[2]);
+						}
+					}
 				}
 				return true;
 			case CMD_GET_FRAME:

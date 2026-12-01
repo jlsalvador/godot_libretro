@@ -127,6 +127,10 @@ class LibretroSession : public RefCounted {
 	// Per-port rumble strength (0..1) set by the core through the rumble
 	// interface: 0 = strong (large) motor, 1 = weak (small) motor.
 	std::array<std::array<float, 2>, MAX_PLAYERS> port_rumble = {};
+
+	std::mutex sensor_mutex;
+	std::array<std::array<float, 3>, MAX_PLAYERS> sensor_accel = {};
+	std::array<std::array<float, 3>, MAX_PLAYERS> sensor_gyro = {};
 	// Separate from output_mutex: a rumble read should not wait behind a frame
 	// conversion, and the Vulkan readback holds that lock for a whole copy.
 	mutable std::mutex rumble_mutex;
@@ -199,6 +203,8 @@ class LibretroSession : public RefCounted {
 	void _trace_line(const std::string &line);
 	static void _log_callback(retro_log_level level, const char *format, ...);
 	static bool _set_rumble_state(unsigned p_port, retro_rumble_effect p_effect, uint16_t p_strength);
+	static bool _set_sensor_state(unsigned p_port, enum retro_sensor_action p_action, unsigned p_rate);
+	static float _get_sensor_input(unsigned p_port, unsigned p_id);
 	static void _video_refresh_callback(const void *data, unsigned width, unsigned height, size_t pitch);
 	static void _audio_sample_callback(int16_t left, int16_t right);
 	static size_t _audio_sample_batch_callback(const int16_t *data, size_t frames);
@@ -246,6 +252,9 @@ public:
 
 	void set_joypad_button(int port, int button_id, bool pressed);
 	void set_analog_axis(int port, int axis_id, float value);
+	// Acceleration in g (gravity included) and angular velocity in rad/s,
+	// in the controller's local frame.
+	void set_sensor(int port, const Vector3 &accel, const Vector3 &gyro);
 	void set_controller_port_device(int port, unsigned device);
 	bool get_joypad_button(int port, int button_id) const;
 	float get_analog_axis(int port, int axis) const;

@@ -28,6 +28,7 @@ enum Command : uint32_t {
 	CMD_SET_PORT_DEVICE,
 	CMD_STOP,
 	CMD_QUIT,
+	CMD_SENSOR,
 };
 
 enum Status : int32_t {
@@ -51,6 +52,15 @@ struct Reply {
 struct InputState {
 	uint32_t buttons[4];
 	int16_t axes[4][4];
+};
+
+// One controller's motion, in the libretro sensor units: acceleration in g
+// (gravity included) and angular velocity in radians per second, both in the
+// controller's local frame.
+struct SensorState {
+	uint32_t port;
+	float accel[3];
+	float gyro[3];
 };
 
 struct CoreInfo {
