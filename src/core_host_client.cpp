@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -34,20 +35,50 @@ namespace {
 // creates before spawning: no path, no bind, no listen, no connect to poll.
 constexpr int HOST_FD = 3;
 
-#if defined(GODOT_LIBRETRO_HOST_BLOB) && defined(__linux__) && defined(SYS_memfd_create)
+#if defined(GODOT_LIBRETRO_HOST_BLOB)
 extern "C" {
 // The frontend the extension carries, linked as read-only data by SConstruct.
 extern const unsigned char godot_libretro_host_blob_start[];
 extern const unsigned char godot_libretro_host_blob_end[];
 }
 
-// Writes that frontend to an anonymous RAM file and returns the path the kernel
-// can execute it by. The image never reaches the filesystem, so a game ships no
-// host binary of its own, and it lives exactly as long as the host running it.
-std::string host_image_from_memory(int &r_fd) {
-	const unsigned char *blob = godot_libretro_host_blob_start;
-	const size_t size = static_cast<size_t>(godot_libretro_host_blob_end - godot_libretro_host_blob_start);
-	if (size == 0) {
+// The embedded frontend. Empty when the extension was built without one.
+struct HostImage {
+	const unsigned char *data = nullptr;
+	size_t size = 0;
+};
+
+HostImage embedded_host_image() {
+	HostImage image;
+	image.data = godot_libretro_host_blob_start;
+	image.size = static_cast<size_t>(godot_libretro_host_blob_end - godot_libretro_host_blob_start);
+	if (image.size == 0) {
+		image.data = nullptr;
+	}
+	return image;
+}
+
+bool write_image(int p_fd, const HostImage &p_image) {
+	size_t written = 0;
+	while (written < p_image.size) {
+		const ssize_t chunk = write(p_fd, p_image.data + written, p_image.size - written);
+		if (chunk < 0 && errno == EINTR) {
+			continue;
+		}
+		if (chunk <= 0) {
+			return false;
+		}
+		written += static_cast<size_t>(chunk);
+	}
+	return true;
+}
+
+// The image in an anonymous RAM file: nothing reaches the filesystem, and it
+// lives exactly as long as the host running it. GODOT_LIBRETRO_HOST_FILE=1
+// skips it, which is how the tests cover the file path below.
+std::string host_image_in_memory(const HostImage &p_image, int &r_fd) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+	if (p_image.data == nullptr || OS::get_singleton()->has_environment("GODOT_LIBRETRO_HOST_FILE")) {
 		return std::string();
 	}
 	// Not MFD_CLOEXEC: the kernel resolves /proc/self/fd/N while executing the
@@ -57,28 +88,74 @@ std::string host_image_from_memory(int &r_fd) {
 	if (fd < 0) {
 		return std::string();
 	}
-	size_t written = 0;
-	while (written < size) {
-		const ssize_t chunk = write(fd, blob + written, size - written);
-		if (chunk < 0 && errno == EINTR) {
-			continue;
-		}
-		if (chunk <= 0) {
-			close(fd);
-			return std::string();
-		}
-		written += static_cast<size_t>(chunk);
+	if (!write_image(fd, p_image)) {
+		close(fd);
+		return std::string();
 	}
 	r_fd = fd;
 	char proc_path[64];
 	std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
 	return std::string(proc_path);
+#else
+	(void)p_image;
+	(void)r_fd;
+	return std::string();
+#endif
+}
+
+// The same image as a file in the user data directory, for a kernel or a
+// sandbox that refuses to execute an anonymous file. The caller removes it as
+// soon as the host runs: the image is mapped by then.
+std::string host_image_in_file(const HostImage &p_image) {
+	if (p_image.data == nullptr) {
+		return std::string();
+	}
+	static std::atomic<unsigned> counter{0};
+	const String directory = String(OS::get_singleton()->get_user_data_dir()).path_join("host");
+	DirAccess::make_dir_recursive_absolute(directory);
+	const CharString directory_utf8 = directory.utf8();
+	char path[4096];
+	// O_EXCL against a name of its own: a leftover from a killed game must not
+	// be adopted, and a stale name only costs another attempt.
+	int fd = -1;
+	for (int attempt = 0; attempt < 8 && fd < 0; attempt++) {
+		const int length = std::snprintf(path, sizeof(path), "%s/godot_libretro.%d.%u",
+				directory_utf8.get_data(), static_cast<int>(getpid()), counter.fetch_add(1));
+		if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) {
+			return std::string();
+		}
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+	}
+	if (fd < 0) {
+		return std::string();
+	}
+	if (!write_image(fd, p_image)) {
+		close(fd);
+		unlink(path);
+		return std::string();
+	}
+	close(fd);
+	return std::string(path);
 }
 #else
-// A build without the embedded frontend, or a kernel without anonymous files:
-// the client starts the host from a file instead.
-std::string host_image_from_memory(int &r_fd) {
+// A build without the embedded frontend: the client starts the host from a file.
+struct HostImage {
+	const unsigned char *data = nullptr;
+	size_t size = 0;
+};
+
+HostImage embedded_host_image() {
+	return HostImage();
+}
+
+std::string host_image_in_memory(const HostImage &p_image, int &r_fd) {
+	(void)p_image;
 	(void)r_fd;
+	return std::string();
+}
+
+std::string host_image_in_file(const HostImage &p_image) {
+	(void)p_image;
 	return std::string();
 }
 #endif
@@ -208,31 +285,37 @@ bool CoreHostClient::spawn_host() {
 		const_cast<char *>("--log-file"), const_cast<char *>(log_utf8.get_data()),
 		nullptr,
 	};
-	// Two ways to start the same frontend: the image this extension carries,
-	// executed from an anonymous RAM file, and a host file. The file wins when
-	// the caller named it, so a tool or a test can point at its own build.
-	int image_fd = -1;
-	std::string image = host_path.empty() ? host_image_from_memory(image_fd) : std::string();
-	if (image.empty()) {
-		if (!resolve_host_path()) {
-			posix_spawn_file_actions_destroy(&actions);
-			close(fds[0]);
-			close(fds[1]);
-			return false;
-		}
-		image = host_path;
-	}
+	// Every way of starting the same frontend, in order: the file the caller
+	// named, the image this extension carries (from an anonymous RAM file, then
+	// written out for a kernel that refuses those), and the file lookups.
 	pid_t pid = -1;
-	int error = posix_spawn(&pid, image.c_str(), &actions, nullptr, argv, environ);
-	if (error != 0 && image_fd >= 0) {
-		// A hardened kernel can refuse to execute an anonymous file
-		// (vm.memfd_noexec) or a sandbox can refuse the syscall: keep the file
-		// path as the way out instead of failing the start.
-		close(image_fd);
-		image_fd = -1;
-		if (resolve_host_path()) {
-			image = host_path;
-			error = posix_spawn(&pid, image.c_str(), &actions, nullptr, argv, environ);
+	int error = ENOENT;
+	auto spawn_from = [&](const std::string &p_image_path) {
+		error = posix_spawn(&pid, p_image_path.c_str(), &actions, nullptr, argv, environ);
+		return error == 0;
+	};
+
+	bool started = false;
+	int image_fd = -1;
+	std::string image_file;
+	if (!host_path.empty()) {
+		started = spawn_from(host_path);
+	} else {
+		const HostImage image = embedded_host_image();
+		if (image.data != nullptr) {
+			const std::string in_memory = host_image_in_memory(image, image_fd);
+			if (!in_memory.empty()) {
+				started = spawn_from(in_memory);
+			}
+			if (!started) {
+				image_file = host_image_in_file(image);
+				if (!image_file.empty()) {
+					started = spawn_from(image_file);
+				}
+			}
+		}
+		if (!started) {
+			started = resolve_host_path() && spawn_from(host_path);
 		}
 	}
 	posix_spawn_file_actions_destroy(&actions);
@@ -240,7 +323,12 @@ bool CoreHostClient::spawn_host() {
 		// The child kept its own descriptor, so the image outlives this one.
 		close(image_fd);
 	}
-	if (error != 0) {
+	if (!image_file.empty()) {
+		// The host has its image mapped and cannot be restarted from it: the
+		// file was only a way past a kernel that refuses anonymous ones.
+		unlink(image_file.c_str());
+	}
+	if (!started) {
 		close(fds[0]);
 		close(fds[1]);
 		set_error("could not spawn the core host: " + std::string(strerror(error)));

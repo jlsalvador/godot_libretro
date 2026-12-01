@@ -78,11 +78,15 @@ That frontend is the `godot_libretro` binary, and it travels inside the
 extension library: the build links it as read-only data of the architecture it
 serves, and the client writes it to an anonymous RAM file (`memfd`) and
 executes it from `/proc/self/fd/<n>`. An exported game therefore ships no
-second binary, nothing is copied next to the player, and no host file ever
-touches the filesystem. A kernel or sandbox that refuses to execute an
-anonymous file leaves the client falling back to a host file: one named with
-`set_host_path()`, one placed beside the executable, or the copy in
-`res://addons/godot_libretro/.bin/linux/<arch>/`.
+second binary and nothing is copied next to the player.
+
+A kernel or a sandbox that refuses to execute an anonymous file gets the same
+image written to the user data directory instead, and the file is removed as
+soon as the host is running. Should even that fail, the client falls back to a
+host file: one named with `set_host_path()`, one placed beside the executable,
+or the copy in `res://addons/godot_libretro/.bin/linux/<arch>/`.
+`GODOT_LIBRETRO_HOST_FILE=1` skips the anonymous file and exercises that path,
+which is what the harness does.
 
 Starting is asynchronous: `begin_load(core)` and `begin_load_game(rom)`
 return at once and `load_finished(ok)` is emitted on the main thread when

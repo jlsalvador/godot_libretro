@@ -22,10 +22,11 @@ namespace godot {
 // the LibretroSession surface the game needs. A core crash or a hung stop
 // kills the helper, never the game.
 //
-// The helper is the frontend this extension library carries: spawn_host()
-// writes it to an anonymous RAM file and executes it from there, so a game
-// ships no second binary and no host file is ever written. set_host_path()
-// still names a host file, which is what a hand-built tree or a tool uses.
+// The helper is the frontend this extension library carries: spawn_host() runs
+// it from an anonymous RAM file, so a game ships no second binary. A kernel
+// that refuses those gets the same image from a short-lived file in the user
+// data directory, removed as soon as the host is running. set_host_path() still
+// names a host file, which is what a hand-built tree or a tool uses.
 //
 // Loading never runs on the caller's thread: begin_load()/begin_load_game()
 // hand the work to a worker and return at once, and `load_finished` is
