@@ -58,6 +58,7 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_joypad_button", "port", "button_id", "pressed"), &CoreHostClient::set_joypad_button);
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &CoreHostClient::set_analog_axis);
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &CoreHostClient::set_sensor);
+	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &CoreHostClient::set_pointer);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &CoreHostClient::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("create_save_state"), &CoreHostClient::create_save_state);
 	ClassDB::bind_method(D_METHOD("restore_save_state", "state"), &CoreHostClient::restore_save_state);
@@ -660,6 +661,21 @@ void CoreHostClient::set_sensor(int p_port, const Vector3 &p_accel, const Vector
 	state.gyro[2] = static_cast<float>(p_gyro.z);
 	// Fire and forget: one message per frame, no reply to wait for.
 	send_message(CMD_SENSOR, &state, sizeof(state));
+}
+
+void CoreHostClient::set_pointer(int p_port, const Vector2 &p_position, bool p_pressed) {
+	if (p_port < 0 || p_port >= 4 || !connected) {
+		return;
+	}
+	PointerState state = {};
+	state.port = static_cast<uint32_t>(p_port);
+	const float x = p_position.x < -1.0f ? -1.0f : (p_position.x > 1.0f ? 1.0f : p_position.x);
+	const float y = p_position.y < -1.0f ? -1.0f : (p_position.y > 1.0f ? 1.0f : p_position.y);
+	state.x = static_cast<int16_t>(x * 32767.0f);
+	state.y = static_cast<int16_t>(y * 32767.0f);
+	state.pressed = p_pressed ? 1 : 0;
+	// Fire and forget: one message per frame, no reply to wait for.
+	send_message(CMD_POINTER, &state, sizeof(state));
 }
 
 bool CoreHostClient::set_controller_port_device(int p_port, unsigned p_device) {

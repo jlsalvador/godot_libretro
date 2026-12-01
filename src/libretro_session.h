@@ -124,6 +124,9 @@ class LibretroSession : public RefCounted {
 	// polls each port independently.
 	std::array<std::array<bool, 16>, MAX_PLAYERS> port_buttons = {};
 	std::array<std::array<int16_t, 4>, MAX_PLAYERS> port_axes = {};
+	// Absolute pointer per port, in libretro units (x right, y down).
+	std::array<std::array<int16_t, 2>, MAX_PLAYERS> port_pointer = {};
+	std::array<bool, MAX_PLAYERS> port_pointer_pressed = {};
 	// Per-port rumble strength (0..1) set by the core through the rumble
 	// interface: 0 = strong (large) motor, 1 = weak (small) motor.
 	std::array<std::array<float, 2>, MAX_PLAYERS> port_rumble = {};
@@ -268,6 +271,7 @@ public:
 	// Acceleration in g (gravity included) and angular velocity in rad/s,
 	// in the controller's local frame.
 	void set_sensor(int port, const Vector3 &accel, const Vector3 &gyro);
+	void set_pointer(int port, const Vector2 &position, bool pressed);
 	void set_controller_port_device(int port, unsigned device);
 	bool get_joypad_button(int port, int button_id) const;
 	float get_analog_axis(int port, int axis) const;

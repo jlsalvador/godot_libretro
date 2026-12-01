@@ -30,6 +30,7 @@ enum Command : uint32_t {
 	CMD_QUIT,
 	CMD_SENSOR,
 	CMD_GET_OPTIONS,
+	CMD_POINTER,
 };
 
 enum Status : int32_t {
@@ -62,6 +63,16 @@ struct SensorState {
 	uint32_t port;
 	float accel[3];
 	float gyro[3];
+};
+
+// One controller's pointer, as a frontend that aims at a screen reports it:
+// x right and y down, both -32768..32767, and pressed false when the aim is
+// off the screen.
+struct PointerState {
+	uint32_t port;
+	int16_t x;
+	int16_t y;
+	uint8_t pressed;
 };
 
 struct CoreInfo {

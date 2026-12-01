@@ -53,6 +53,22 @@ func _run_test() -> void:
 	if audio_frames == 0:
 		_fail("the host produced no audio")
 		return
+	# A frontend that aims at a screen sends the pointer; the dummy keeps the
+	# last one in its serialized state, so the wire is checked end to end.
+	client.set_pointer(0, Vector2(0.5, -0.25), true)
+	var frames_before := client.get_video_frames_received()
+	var pointer_deadline := Time.get_ticks_msec() + 2000
+	while client.get_video_frames_received() < frames_before + 2 and Time.get_ticks_msec() < pointer_deadline:
+		OS.delay_msec(1)
+	var state: PackedByteArray = client.create_save_state()
+	if state.size() < 21:
+		_fail("the dummy state is too short: %d bytes" % state.size())
+		return
+	var pointer_x := state.decode_s16(16)
+	var pointer_y := state.decode_s16(18)
+	if pointer_x < 16000 or pointer_y > -8000 or state[20] != 1:
+		_fail("the host should forward the pointer, got x=%d y=%d pressed=%d" % [pointer_x, pointer_y, state[20]])
+		return
 	var alive_before := client.is_alive()
 	client.stop()
 	var alive_after := client.is_alive()

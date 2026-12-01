@@ -159,6 +159,10 @@ struct Host {
 
 	std::mutex input_mutex;
 	InputState input = {};
+	// Absolute pointer per port (x right, y down) for a frontend that aims
+	// at a screen.
+	int16_t pointer[4][2] = {};
+	bool pointer_pressed[4] = {};
 
 	std::mutex sensor_mutex;
 	float sensor_accel[4][3] = {};
@@ -735,6 +739,16 @@ struct Host {
 			std::lock_guard<std::mutex> lock(input_mutex);
 			return input.axes[port][index * 2 + id];
 		}
+		if (device == RETRO_DEVICE_POINTER && index == 0) {
+			std::lock_guard<std::mutex> lock(input_mutex);
+			switch (id) {
+				case RETRO_DEVICE_ID_POINTER_X: return pointer[port][0];
+				case RETRO_DEVICE_ID_POINTER_Y: return pointer[port][1];
+				case RETRO_DEVICE_ID_POINTER_PRESSED: return pointer_pressed[port] ? 1 : 0;
+				case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
+				default: return 0;
+			}
+		}
 		return 0;
 	}
 
@@ -1110,6 +1124,18 @@ struct Host {
 				if (payload.size() == sizeof(InputState)) {
 					std::lock_guard<std::mutex> lock(input_mutex);
 					memcpy(&input, payload.data(), sizeof(input));
+				}
+				return true;
+			case CMD_POINTER:
+				if (payload.size() == sizeof(PointerState)) {
+					PointerState state = {};
+					memcpy(&state, payload.data(), sizeof(state));
+					if (state.port < 4) {
+						std::lock_guard<std::mutex> lock(input_mutex);
+						pointer[state.port][0] = state.x;
+						pointer[state.port][1] = state.y;
+						pointer_pressed[state.port] = state.pressed != 0;
+					}
 				}
 				return true;
 			case CMD_SENSOR:

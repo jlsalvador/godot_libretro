@@ -30,7 +30,7 @@
 #define AUDIO_FRAMES_PER_RUN 800
 #define SAVE_SIZE 32
 #define BIOS_FILE "sample.bios"
-#define DUMMY_STATE_SIZE 16
+#define DUMMY_STATE_SIZE 24
 
 static retro_environment_t environment;
 static retro_video_refresh_t video_refresh;
@@ -38,6 +38,10 @@ static retro_audio_sample_t audio_sample;
 static retro_audio_sample_batch_t audio_sample_batch;
 static retro_input_poll_t input_poll;
 static retro_input_state_t input_state;
+/* Last pointer the frontend reported: a suite checks it through the state. */
+static int16_t pointer_x;
+static int16_t pointer_y;
+static bool pointer_pressed;
 
 static bool can_dupe;
 static struct retro_log_callback log_cb;
@@ -285,6 +289,11 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {
 
 void retro_run(void) {
   static uint16_t frame[VIDEO_WIDTH * VIDEO_HEIGHT];
+  if (input_state) {
+    pointer_x = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+    pointer_y = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+    pointer_pressed = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+  }
   static int16_t audio[AUDIO_FRAMES_PER_RUN * 2];
   uint64_t counter;
   memcpy(&counter, save_ram, sizeof(counter));
@@ -334,6 +343,9 @@ bool retro_serialize(void *data, size_t size) {
   uint8_t *state = (uint8_t *)data;
   memcpy(state, save_ram, 8);
   memcpy(state + 8, &run_frames, 8);
+  memcpy(state + 16, &pointer_x, 2);
+  memcpy(state + 18, &pointer_y, 2);
+  state[20] = pointer_pressed ? 1 : 0;
   return true;
 }
 
@@ -343,6 +355,9 @@ bool retro_unserialize(const void *data, size_t size) {
   const uint8_t *state = (const uint8_t *)data;
   memcpy(save_ram, state, 8);
   memcpy(&run_frames, state + 8, 8);
+  memcpy(&pointer_x, state + 16, 2);
+  memcpy(&pointer_y, state + 18, 2);
+  pointer_pressed = state[20] != 0;
   return true;
 }
 unsigned retro_api_version(void) {

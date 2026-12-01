@@ -74,6 +74,7 @@ public:
 	// Acceleration in g (gravity included) and angular velocity in rad/s,
 	// in the controller's local frame.
 	void set_sensor(int p_port, const Vector3 &p_accel, const Vector3 &p_gyro);
+	void set_pointer(int p_port, const Vector2 &p_position, bool p_pressed);
 	bool set_controller_port_device(int p_port, unsigned p_device);
 
 	PackedByteArray create_save_state();

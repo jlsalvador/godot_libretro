@@ -240,6 +240,7 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_joypad_button", "port", "button_id", "pressed"), &LibretroSession::set_joypad_button);
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &LibretroSession::set_analog_axis);
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &LibretroSession::set_sensor);
+	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &LibretroSession::set_pointer);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &LibretroSession::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("get_joypad_button", "port", "button_id"), &LibretroSession::get_joypad_button);
 	ClassDB::bind_method(D_METHOD("get_analog_axis", "port", "axis"), &LibretroSession::get_analog_axis);
@@ -1097,6 +1098,16 @@ void LibretroSession::set_sensor(int p_port, const Vector3 &p_accel, const Vecto
 	sensor_gyro[p_port] = { static_cast<float>(p_gyro.x), static_cast<float>(p_gyro.y), static_cast<float>(p_gyro.z) };
 }
 
+void LibretroSession::set_pointer(int p_port, const Vector2 &p_position, bool p_pressed) {
+	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(input_mutex);
+	port_pointer[p_port][0] = static_cast<int16_t>(std::clamp(p_position.x, -1.0f, 1.0f) * 32767.0f);
+	port_pointer[p_port][1] = static_cast<int16_t>(std::clamp(p_position.y, -1.0f, 1.0f) * 32767.0f);
+	port_pointer_pressed[p_port] = p_pressed;
+}
+
 void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) {
 	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || controller_port_device == nullptr || !core_initialized) {
@@ -1916,6 +1927,15 @@ int16_t LibretroSession::_read_input(unsigned p_port, unsigned p_device, unsigne
 	if (p_device == RETRO_DEVICE_ANALOG && p_index <= RETRO_DEVICE_INDEX_ANALOG_RIGHT && p_id <= RETRO_DEVICE_ID_ANALOG_Y) {
 		unsigned axis = p_index * 2 + p_id;
 		return port_axes[p_port][axis];
+	}
+	if (p_device == RETRO_DEVICE_POINTER && p_index == 0) {
+		switch (p_id) {
+			case RETRO_DEVICE_ID_POINTER_X: return port_pointer[p_port][0];
+			case RETRO_DEVICE_ID_POINTER_Y: return port_pointer[p_port][1];
+			case RETRO_DEVICE_ID_POINTER_PRESSED: return port_pointer_pressed[p_port] ? 1 : 0;
+			case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
+			default: return 0;
+		}
 	}
 	return 0;
 }
