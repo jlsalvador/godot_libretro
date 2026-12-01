@@ -60,8 +60,11 @@ jobs:
       # A run_attempt in the key keeps a re-run from saving over its own cache,
       # and a failed compile still leaves a usable ccache. A cache that cannot
       # be saved (a fork pull request, a cancelled run) must not fail the build.
+      # A tag ref writes nothing: its cache would be visible to that tag alone,
+      # so a release run reads the default branch's cache and leaves no copy
+      # behind for a tag that never runs again.
       - name: Save the ccache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/') }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

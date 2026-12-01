@@ -8,11 +8,16 @@
 # against the dummy test core) -> package -> publish (tags only; the release
 # body is the tag's own message when it has one).
 #
-# A release (a tag push or a manual run) builds both architectures. Branch
-# pushes and pull requests build x86_64 only and stop after the harness: the
-# arm64 build is the one a release needs, and nothing else does.
+# A release (a tag push or a manual run) builds both architectures; pull
+# requests build x86_64 only and stop after the harness.
 #
-# The extension jobs share a per-architecture ccache (actions/cache), so a tag
+# Branch pushes build both architectures as well, and the reason is the cache:
+# a cache is visible to the ref of the run that wrote it and to the default
+# branch, never to another tag, so an arm64 cache written by a release tag
+# would be dead weight for every later release. Written by main, both
+# architectures find a warm ccache on release day.
+#
+# The extension jobs share a per-architecture ccache (actions/cache), so a
 # build after the first only compiles the sources that changed.
 #
 # Actions are pinned by commit SHA with the version in the trailing comment:
@@ -51,8 +56,10 @@ jobs:
       elf_arch: x86-64
 
   extension-arm64:
-    # Releases only: a branch push or a pull request stops after the harness.
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    # Branch pushes and releases: the arm64 ccache has to be written by the
+    # default branch for a release run to see it (see the flow notes above).
+    # A pull request stops after the x86_64 harness instead.
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/extension.yml
     with:
       arch: arm64
