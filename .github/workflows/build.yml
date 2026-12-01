@@ -85,11 +85,22 @@ jobs:
           path: artifacts
       - name: Unpack the artifacts
         run: for t in artifacts/*.tar; do tar -xf "$t"; done
+      # godot-builds' releases intermittently answer 5xx, so the zip is both
+      # cached under a key that pins version and checksum and retried on any
+      # error; the checksum still runs on the cached copy.
+      - name: Cache the Godot download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/godot.zip
+          key: godot-${{ env.GODOT_VERSION }}-${{ env.GODOT_SHA512 }}
       - name: Install Godot
         run: |
           zip="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" \
-            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/${zip}"
+          if [ ! -f "$RUNNER_TEMP/godot.zip" ]; then
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+              -o "$RUNNER_TEMP/godot.zip" \
+              "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}/${zip}"
+          fi
           echo "${GODOT_SHA512}  $RUNNER_TEMP/godot.zip" | sha512sum -c -
           unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
           chmod +x "$RUNNER_TEMP/godot/${zip%.zip}"
