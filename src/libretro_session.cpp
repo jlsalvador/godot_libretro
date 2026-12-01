@@ -1784,7 +1784,14 @@ void LibretroSession::_log_callback(retro_log_level p_level, const char *p_forma
 		default:
 			break;
 	}
+	// The interface leaves the line break to the core and not every core ends
+	// its message with one: add the missing one here, or consecutive lines run
+	// together.
 	fprintf(stderr, "%s %s", prefix, buffer);
+	size_t length = strlen(buffer);
+	if (length == 0 || buffer[length - 1] != '\n') {
+		fputc('\n', stderr);
+	}
 }
 
 void LibretroSession::_video_refresh_callback(const void *p_data, unsigned p_width, unsigned p_height, size_t p_pitch) {
