@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <signal.h>
 #include <spawn.h>
@@ -10,6 +11,11 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#endif
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -25,8 +31,57 @@ extern char **environ;
 
 namespace {
 // The host reads and writes the child end of the socketpair the client
-// creates before fork: no path, no bind, no listen, no connect to poll.
+// creates before spawning: no path, no bind, no listen, no connect to poll.
 constexpr int HOST_FD = 3;
+
+#if defined(GODOT_LIBRETRO_HOST_BLOB) && defined(__linux__) && defined(SYS_memfd_create)
+extern "C" {
+// The frontend the extension carries, linked as read-only data by SConstruct.
+extern const unsigned char godot_libretro_host_blob_start[];
+extern const unsigned char godot_libretro_host_blob_end[];
+}
+
+// Writes that frontend to an anonymous RAM file and returns the path the kernel
+// can execute it by. The image never reaches the filesystem, so a game ships no
+// host binary of its own, and it lives exactly as long as the host running it.
+std::string host_image_from_memory(int &r_fd) {
+	const unsigned char *blob = godot_libretro_host_blob_start;
+	const size_t size = static_cast<size_t>(godot_libretro_host_blob_end - godot_libretro_host_blob_start);
+	if (size == 0) {
+		return std::string();
+	}
+	// Not MFD_CLOEXEC: the kernel resolves /proc/self/fd/N while executing the
+	// image, so the descriptor has to outlive the spawn in the child. The host
+	// closes whatever the game left open as soon as it starts.
+	const int fd = static_cast<int>(syscall(SYS_memfd_create, "godot_libretro-host", 0));
+	if (fd < 0) {
+		return std::string();
+	}
+	size_t written = 0;
+	while (written < size) {
+		const ssize_t chunk = write(fd, blob + written, size - written);
+		if (chunk < 0 && errno == EINTR) {
+			continue;
+		}
+		if (chunk <= 0) {
+			close(fd);
+			return std::string();
+		}
+		written += static_cast<size_t>(chunk);
+	}
+	r_fd = fd;
+	char proc_path[64];
+	std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+	return std::string(proc_path);
+}
+#else
+// A build without the embedded frontend, or a kernel without anonymous files:
+// the client starts the host from a file instead.
+std::string host_image_from_memory(int &r_fd) {
+	(void)r_fd;
+	return std::string();
+}
+#endif
 }
 
 CoreHostClient::~CoreHostClient() {
@@ -98,8 +153,8 @@ bool CoreHostClient::resolve_host_path() {
 	if (!host_path.empty()) {
 		return true;
 	}
-	// Transparent default: the addon's export plugin puts the host beside
-	// the executable; an editor run has it in the addon tree.
+	// Where a build without the embedded frontend finds one: a host the
+	// caller placed beside the executable, or the copy the addon tree holds.
 	const String beside = String(OS::get_singleton()->get_executable_path().get_base_dir()).path_join("godot_libretro");
 	if (FileAccess::file_exists(beside)) {
 		host_path = beside.utf8().get_data();
@@ -120,9 +175,6 @@ bool CoreHostClient::resolve_host_path() {
 }
 
 bool CoreHostClient::spawn_host() {
-	if (!resolve_host_path()) {
-		return false;
-	}
 	int fds[2] = { -1, -1 };
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
 		set_error("could not create the host socket");
@@ -149,16 +201,45 @@ bool CoreHostClient::spawn_host() {
 	const std::string fd = std::to_string(HOST_FD);
 	const CharString log_utf8 = log_path.utf8();
 	char *argv[] = {
-		const_cast<char *>(host_path.c_str()),
+		const_cast<char *>("godot_libretro"),
 		const_cast<char *>("--fd"), const_cast<char *>(fd.c_str()),
 		const_cast<char *>("--system-dir"), const_cast<char *>(system_directory.c_str()),
 		const_cast<char *>("--save-dir"), const_cast<char *>(save_directory.c_str()),
 		const_cast<char *>("--log-file"), const_cast<char *>(log_utf8.get_data()),
 		nullptr,
 	};
+	// Two ways to start the same frontend: the image this extension carries,
+	// executed from an anonymous RAM file, and a host file. The file wins when
+	// the caller named it, so a tool or a test can point at its own build.
+	int image_fd = -1;
+	std::string image = host_path.empty() ? host_image_from_memory(image_fd) : std::string();
+	if (image.empty()) {
+		if (!resolve_host_path()) {
+			posix_spawn_file_actions_destroy(&actions);
+			close(fds[0]);
+			close(fds[1]);
+			return false;
+		}
+		image = host_path;
+	}
 	pid_t pid = -1;
-	const int error = posix_spawn(&pid, host_path.c_str(), &actions, nullptr, argv, environ);
+	int error = posix_spawn(&pid, image.c_str(), &actions, nullptr, argv, environ);
+	if (error != 0 && image_fd >= 0) {
+		// A hardened kernel can refuse to execute an anonymous file
+		// (vm.memfd_noexec) or a sandbox can refuse the syscall: keep the file
+		// path as the way out instead of failing the start.
+		close(image_fd);
+		image_fd = -1;
+		if (resolve_host_path()) {
+			image = host_path;
+			error = posix_spawn(&pid, image.c_str(), &actions, nullptr, argv, environ);
+		}
+	}
 	posix_spawn_file_actions_destroy(&actions);
+	if (image_fd >= 0) {
+		// The child kept its own descriptor, so the image outlives this one.
+		close(image_fd);
+	}
 	if (error != 0) {
 		close(fds[0]);
 		close(fds[1]);

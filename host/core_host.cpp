@@ -1470,8 +1470,19 @@ struct Host {
 
 } // namespace
 
+// The game hands over the client end and nothing else, but a frontend started
+// from an anonymous RAM file inherits its own image descriptor and whatever the
+// game left open. Keep the streams and the socket; drop the rest.
+static void close_inherited_fds(int client_fd) {
+	const int keep_from = client_fd > 2 ? client_fd + 1 : 3;
+	for (int fd = keep_from; fd < 1024; fd++) {
+		close(fd);
+	}
+}
+
 int main(int argc, char **argv) {
 	int client_fd = -1;
+	const char *log_path = nullptr;
 	Host host;
 	for (int i = 1; i < argc; i++) {
 		const std::string arg = argv[i];
@@ -1482,15 +1493,18 @@ int main(int argc, char **argv) {
 		} else if (arg == "--save-dir" && i + 1 < argc) {
 			host.save_directory = argv[++i];
 		} else if (arg == "--log-file" && i + 1 < argc) {
-			const char *log_path = argv[++i];
-			if (FILE *file = freopen(log_path, "a", stderr)) {
-				setvbuf(file, nullptr, _IONBF, 0);
-			}
+			log_path = argv[++i];
 		}
 	}
 	if (client_fd < 0) {
 		log_line("usage: %s --fd N [--system-dir DIR] [--save-dir DIR]", argv[0]);
 		return 2;
+	}
+	close_inherited_fds(client_fd);
+	if (log_path != nullptr) {
+		if (FILE *file = freopen(log_path, "a", stderr)) {
+			setvbuf(file, nullptr, _IONBF, 0);
+		}
 	}
 	if (host.system_directory.empty()) {
 		host.system_directory = ".";

@@ -79,6 +79,9 @@ jobs:
           [ "${#sos[@]}" -gt 0 ] || { echo "No .so artifacts in build/godot_libretro" >&2; exit 1; }
           for so in "${sos[@]}"; do
             file -b "$so" | grep -q "${{ inputs.elf_arch }}" || { echo "$so is not ${{ inputs.elf_arch }}" >&2; exit 1; }
+            # The core host travels inside each library, so an artifact without
+            # the blob would leave the game without an out-of-process frontend.
+            readelf -S "$so" | grep -q '\.host_blob' || { echo "$so carries no core host" >&2; exit 1; }
           done
       # A tarball, not the directory: it keeps the modification times that make
       # compares in the package job (a plain artifact download resets them) and

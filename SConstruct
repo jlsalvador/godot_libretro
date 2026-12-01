@@ -89,6 +89,19 @@ obj_dir = "build/obj/%s/%s" % (env["arch"], variant)
 env.VariantDir(obj_dir, "src", duplicate=0)
 sources = [os.path.join(obj_dir, node.name) for node in Glob("src/*.cpp")]
 
+# The out-of-process core host travels inside the extension library: the caller
+# builds it for the target architecture and points HOST_BLOB at the assembly
+# file that turns it into read-only data, so an exported game carries the host
+# in the extension instead of shipping a second binary beside it. Without the
+# variable the extension simply has no embedded copy, and the client falls back
+# to a host file (see CoreHostClient::spawn_host).
+host_blob = os.environ.get("HOST_BLOB", "")
+if host_blob:
+	if not os.path.isfile(host_blob):
+		raise SystemExit("HOST_BLOB is missing: %s" % host_blob)
+	env.Append(CPPDEFINES=["GODOT_LIBRETRO_HOST_BLOB"])
+	sources.append(host_blob)
+
 library = env.SharedLibrary(
 	"%s/libgodot_libretro%s" % (output_dir, env["SHLIBSUFFIX"]),
 	source=sources,

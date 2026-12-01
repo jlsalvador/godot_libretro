@@ -8,9 +8,9 @@ presented through a frontend-owned Vulkan device.
 The release artifact is a single zip for Linux:
 
 - `godot_libretro-linux-extension-<version>.zip`: the GDExtension for both
-  architectures, debug and release, plus `godot_libretro` for each
-  architecture and the export plugin. Extract it over a Godot project root and
-  it lands in `addons/godot_libretro/...`.
+  architectures, debug and release, each one carrying the out-of-process core
+  host for its architecture. Extract it over a Godot project root and it lands
+  in `addons/godot_libretro/...`.
 
 ## Cores
 
@@ -67,13 +67,22 @@ clean` keeps, and CI enables it the same way.
 ## Core host (out of process)
 
 The extension can run a core in a separate process instead of inside the
-Godot process. `CoreHostClient` launches `godot_libretro` (shipped
-in the addon under `.bin/linux/<arch>/`), sends the core and content paths,
-and streams frames, audio and input over a socketpair the client creates
-before spawning: the descriptor is connected by construction, so there is
-no socket path, bind, listen or connect to wait for. The host owns the
-core for its whole lifetime: a crash or a hung teardown kills only that
-helper, and the client reports it and can start another one.
+Godot process. `CoreHostClient` starts the frontend, sends the core and
+content paths, and streams frames, audio and input over a socketpair the
+client creates before spawning: the descriptor is connected by construction,
+so there is no socket path, bind, listen or connect to wait for. The host
+owns the core for its whole lifetime: a crash or a hung teardown kills only
+that helper, and the client reports it and can start another one.
+
+That frontend is the `godot_libretro` binary, and it travels inside the
+extension library: the build links it as read-only data of the architecture it
+serves, and the client writes it to an anonymous RAM file (`memfd`) and
+executes it from `/proc/self/fd/<n>`. An exported game therefore ships no
+second binary, nothing is copied next to the player, and no host file ever
+touches the filesystem. A kernel or sandbox that refuses to execute an
+anonymous file leaves the client falling back to a host file: one named with
+`set_host_path()`, one placed beside the executable, or the copy in
+`res://addons/godot_libretro/.bin/linux/<arch>/`.
 
 Starting is asynchronous: `begin_load(core)` and `begin_load_game(rom)`
 return at once and `load_finished(ok)` is emitted on the main thread when
@@ -81,15 +90,10 @@ the core or the content is ready or rejected, so a slow `dlopen` or Vulkan
 init never stalls a frame. `load_core()`/`load_game()` keep the blocking
 contract by waiting on the same worker, for tests and tools.
 
-The addon ships an `EditorExportPlugin` (`plugin.cfg` / `export_plugin.gd`):
-enable it once in Project Settings › Plugins, and an export copies the host
-beside the executable and keeps it out of the `.pck`. Without a configured
-host path, the client uses that sibling binary; in the editor it falls back
-to the addon path. The in-process `LibretroSession` remains available for
+The host is built with the same pinned Buildroot toolchain as the extension,
+one per architecture, and `make release` / `make package` embed each one in
+its extension library. The in-process `LibretroSession` remains available for
 editor runs and tests.
-
-The host is built with `make release` (or `make package`) for both
-architectures with the same pinned Buildroot toolchain as the extension.
 
 ## Architecture and the glibc baseline
 
