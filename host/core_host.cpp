@@ -164,6 +164,14 @@ struct Host {
 	// at a screen.
 	int16_t pointer[4][2] = {};
 	bool pointer_pressed[4] = {};
+	// The device each port was wired to, so a core polls a device only where it
+	// is declared.
+	unsigned port_wiring[4] = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+	// Light gun state per port: the same absolute aim plus its buttons. Until
+	// the client aims, the gun points off the screen, which is what a core that
+	// checks the flag expects before the first report.
+	int16_t lightgun[4][2] = {{ -32768, -32768 }, { -32768, -32768 }, { -32768, -32768 }, { -32768, -32768 }};
+	uint32_t lightgun_flags[4] = { LIGHTGUN_OFFSCREEN, LIGHTGUN_OFFSCREEN, LIGHTGUN_OFFSCREEN, LIGHTGUN_OFFSCREEN };
 
 	std::mutex sensor_mutex;
 	float sensor_accel[4][3] = {};
@@ -746,7 +754,6 @@ struct Host {
 	}
 
 	int16_t read_input(unsigned port, unsigned device, unsigned index, unsigned id) {
-		(void)index;
 		if (port >= 4) {
 			return 0;
 		}
@@ -776,6 +783,16 @@ struct Host {
 				case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
 				default: return 0;
 			}
+		}
+		// One gun per port, at index 0, and only where the port is wired to it:
+		// libretro tells cores to poll the base device with the base index, and a
+		// port that carries a pad reports nothing for it.
+		// A specialised gun device keeps the base device in its low bits, so
+		// RETRO_DEVICE_MASK is enough.
+		if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN && index == 0
+				&& (port_wiring[port] & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) {
+			std::lock_guard<std::mutex> lock(input_mutex);
+			return lightgun_value(lightgun[port][0], lightgun[port][1], lightgun_flags[port], id);
 		}
 		return 0;
 	}
@@ -871,6 +888,25 @@ struct Host {
 			deinit_core();
 		}
 		core_initialized = false;
+		// Every device's last state belongs to the core that read it: a new
+		// core must not inherit the previous game's aim, buttons or motion.
+		{
+			std::lock_guard<std::mutex> lock(input_mutex);
+			input = {};
+			memset(pointer, 0, sizeof(pointer));
+			memset(pointer_pressed, 0, sizeof(pointer_pressed));
+			for (int port = 0; port < 4; port++) {
+				port_wiring[port] = RETRO_DEVICE_JOYPAD;
+				lightgun[port][0] = -32768;
+				lightgun[port][1] = -32768;
+				lightgun_flags[port] = LIGHTGUN_OFFSCREEN;
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(sensor_mutex);
+			memset(sensor_accel, 0, sizeof(sensor_accel));
+			memset(sensor_gyro, 0, sizeof(sensor_gyro));
+		}
 		if (core_handle) {
 			dlclose(core_handle);
 			core_handle = nullptr;
@@ -1191,6 +1227,18 @@ struct Host {
 					}
 				}
 				return true;
+			case CMD_LIGHTGUN:
+				if (payload.size() == sizeof(LightgunState)) {
+					LightgunState state = {};
+					memcpy(&state, payload.data(), sizeof(state));
+					if (state.port < 4) {
+						std::lock_guard<std::mutex> lock(input_mutex);
+						lightgun[state.port][0] = state.x;
+						lightgun[state.port][1] = state.y;
+						lightgun_flags[state.port] = state.flags;
+					}
+				}
+				return true;
 			case CMD_SENSOR:
 				if (payload.size() == sizeof(SensorState)) {
 					SensorState state = {};
@@ -1350,6 +1398,10 @@ struct Host {
 					}
 					PortDevice request = {};
 					memcpy(&request, p_payload.data(), sizeof(request));
+					if (request.port < 4) {
+						std::lock_guard<std::mutex> lock(input_mutex);
+						port_wiring[request.port] = request.device;
+					}
 					set_controller_port_device(request.port, request.device);
 					return { STATUS_OK, {} };
 				}

@@ -2,11 +2,15 @@
 
 #include <cstdint>
 
+#include "input_flags.h"
+
 // Wire format shared by the core host and its clients. Fixed little-endian
 // structs; variable payloads follow the header and are length-prefixed.
 namespace godot_libretro_host {
 
-constexpr uint32_t PROTOCOL_VERSION = 1;
+// Bumped whenever a command or payload changes: the client checks the host's
+// answer at handshake and refuses a binary that speaks another version.
+constexpr uint32_t PROTOCOL_VERSION = 2;
 
 // Largest single message both sides accept. A save state can be large: one
 // from a disc-based core measured 116 MB, so 64 MB was too small and the
@@ -32,6 +36,7 @@ enum Command : uint32_t {
 	CMD_GET_OPTIONS,
 	CMD_POINTER,
 	CMD_GET_DEVICES,
+	CMD_LIGHTGUN,
 };
 
 enum Status : int32_t {
@@ -67,13 +72,24 @@ struct SensorState {
 };
 
 // One controller's pointer, as a frontend that aims at a screen reports it:
-// x right and y down, both -32768..32767, and pressed false when the aim is
+// x right and y down, both -32767..32767, and pressed false when the aim is
 // off the screen.
 struct PointerState {
 	uint32_t port;
 	int16_t x;
 	int16_t y;
 	uint8_t pressed;
+};
+
+// One controller's light gun, as a frontend that aims at a screen reports it:
+// x right and y down, both -32768..32767, plus a LightgunFlag mask. -0x8000 in
+// both axes is the device's out-of-bounds point, which is what an off-screen
+// aim carries; the edge of the screen is -0x7fff, not -0x8000.
+struct LightgunState {
+	uint32_t port;
+	int16_t x;
+	int16_t y;
+	uint32_t flags;
 };
 
 struct CoreInfo {

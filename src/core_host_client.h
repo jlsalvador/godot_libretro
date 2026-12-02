@@ -81,6 +81,9 @@ public:
 	// in the controller's local frame.
 	void set_sensor(int p_port, const Vector3 &p_accel, const Vector3 &p_gyro);
 	void set_pointer(int p_port, const Vector2 &p_position, bool p_pressed);
+	// Buttons are named, not counted: "offscreen", "trigger", "reload", "aux_a",
+	// "aux_b", "aux_c", "start", "select" and the four "dpad_" keys.
+	void set_lightgun(int p_port, const Vector2 &p_position, const Dictionary &p_buttons);
 	bool set_controller_port_device(int p_port, unsigned p_device);
 
 	PackedByteArray create_save_state();

@@ -1,5 +1,9 @@
 extends SceneTree
 
+# RETRO_DEVICE_LIGHTGUN from libretro.h: the device a port must be wired to
+# before a core polls the gun on it.
+const RETRO_DEVICE_LIGHTGUN := 4
+
 ## The remote client spawns the core host, loads a core and content, consumes
 ## frames/audio, and stops it. A crash or hang in the host must not affect
 ## this process.
@@ -75,6 +79,49 @@ func _run_test() -> void:
 	var pointer_y := state.decode_s16(18)
 	if pointer_x < 16000 or pointer_y > -8000 or state[20] != 1:
 		_fail("the host should forward the pointer, got x=%d y=%d pressed=%d" % [pointer_x, pointer_y, state[20]])
+		return
+	# A light gun port reads the same absolute aim through its own device, plus
+	# the buttons a pointer does not carry. The dummy polls the gun only on a
+	# port the frontend wired it to, so that comes first; the buttons are the
+	# keys set_lightgun() names.
+	if not client.set_controller_port_device(0, RETRO_DEVICE_LIGHTGUN):
+		_fail("the host should wire the light gun to port 0")
+		return
+	client.set_lightgun(0, Vector2(-0.5, 0.25), {
+		"trigger": true, "reload": true, "aux_a": true, "aux_c": true,
+		"start": true, "dpad_up": true, "dpad_right": true,
+	})
+	frames_before = client.get_video_frames_received()
+	var gun_deadline := Time.get_ticks_msec() + 2000
+	while client.get_video_frames_received() < frames_before + 2 and Time.get_ticks_msec() < gun_deadline:
+		OS.delay_msec(1)
+	state = client.create_save_state()
+	if state.size() < 29:
+		_fail("the dummy state is too short: %d bytes" % state.size())
+		return
+	var gun_x := state.decode_s16(21)
+	var gun_y := state.decode_s16(23)
+	var gun_flags := state.decode_u32(25)
+	# trigger, reload, aux A, aux C, start, dpad up and right.
+	var expected_gun_flags := (1 << 1) | (1 << 2) | (1 << 3) | (1 << 11) | (1 << 5) | (1 << 7) | (1 << 10)
+	if gun_x > -15000 or gun_y < 7500 or gun_flags != expected_gun_flags:
+		_fail("the host should forward the light gun, got x=%d y=%d flags=%d" % [gun_x, gun_y, gun_flags])
+		return
+	# An aim off the screen travels as the device's out-of-bounds point, which
+	# a core reads as -0x8000 in both axes, whatever position came in.
+	client.set_lightgun(0, Vector2(0.5, 0.5), {"offscreen": true, "trigger": true})
+	frames_before = client.get_video_frames_received()
+	var offscreen_deadline := Time.get_ticks_msec() + 2000
+	while client.get_video_frames_received() < frames_before + 2 and Time.get_ticks_msec() < offscreen_deadline:
+		OS.delay_msec(1)
+	state = client.create_save_state()
+	var offscreen_flags := state.decode_u32(25)
+	var offscreen_x := state.decode_s16(21)
+	var offscreen_y := state.decode_s16(23)
+	# offscreen and trigger, no other button.
+	if offscreen_flags != (1 | (1 << 1)) or offscreen_x != -32768 or offscreen_y != -32768:
+		_fail("the host should forward an offscreen shot, got flags=%d x=%d y=%d" % [
+			offscreen_flags, offscreen_x, offscreen_y])
 		return
 	var alive_before := client.is_alive()
 	client.stop()

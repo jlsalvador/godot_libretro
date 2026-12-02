@@ -1,5 +1,7 @@
 #include "core_host_client.h"
 
+#include "input_buttons.h"
+
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -191,6 +193,7 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &CoreHostClient::set_analog_axis);
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &CoreHostClient::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &CoreHostClient::set_pointer);
+	ClassDB::bind_method(D_METHOD("set_lightgun", "port", "position", "buttons"), &CoreHostClient::set_lightgun);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &CoreHostClient::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("create_save_state"), &CoreHostClient::create_save_state);
 	ClassDB::bind_method(D_METHOD("restore_save_state", "state"), &CoreHostClient::restore_save_state);
@@ -811,8 +814,7 @@ bool CoreHostClient::set_analog_axis(int p_port, int p_axis_id, float p_value) {
 	if (p_port < 0 || p_port >= 4 || p_axis_id < 0 || p_axis_id >= 4) {
 		return false;
 	}
-	const float clamped = p_value < -1.0f ? -1.0f : (p_value > 1.0f ? 1.0f : p_value);
-	input.axes[p_port][p_axis_id] = static_cast<int16_t>(clamped * 32767.0f);
+	input.axes[p_port][p_axis_id] = scale_absolute_axis(p_value);
 	input_dirty = true;
 	return true;
 }
@@ -839,13 +841,28 @@ void CoreHostClient::set_pointer(int p_port, const Vector2 &p_position, bool p_p
 	}
 	PointerState state = {};
 	state.port = static_cast<uint32_t>(p_port);
-	const float x = p_position.x < -1.0f ? -1.0f : (p_position.x > 1.0f ? 1.0f : p_position.x);
-	const float y = p_position.y < -1.0f ? -1.0f : (p_position.y > 1.0f ? 1.0f : p_position.y);
-	state.x = static_cast<int16_t>(x * 32767.0f);
-	state.y = static_cast<int16_t>(y * 32767.0f);
+	state.x = scale_absolute_axis(p_position.x);
+	state.y = scale_absolute_axis(p_position.y);
 	state.pressed = p_pressed ? 1 : 0;
 	// Fire and forget: one message per frame, no reply to wait for.
 	send_message(CMD_POINTER, &state, sizeof(state));
+}
+
+void CoreHostClient::set_lightgun(int p_port, const Vector2 &p_position, const Dictionary &p_buttons) {
+	if (p_port < 0 || p_port >= 4 || !connected) {
+		return;
+	}
+	const LightgunButtons buttons = lightgun_buttons_from(p_buttons);
+	LightgunState state = {};
+	state.port = static_cast<uint32_t>(p_port);
+	// Off the screen, the aim is the device's out-of-bounds point: a core that
+	// ignores the flag still reads a position it cannot mistake for the middle
+	// of the screen.
+	state.x = buttons.offscreen ? -32768 : scale_absolute_axis(p_position.x);
+	state.y = buttons.offscreen ? -32768 : scale_absolute_axis(p_position.y);
+	state.flags = pack_lightgun_flags(buttons);
+	// Fire and forget: one message per frame, no reply to wait for.
+	send_message(CMD_LIGHTGUN, &state, sizeof(state));
 }
 
 bool CoreHostClient::set_controller_port_device(int p_port, unsigned p_device) {

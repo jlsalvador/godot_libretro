@@ -1,5 +1,7 @@
 #include "libretro_session.h"
 
+#include "input_buttons.h"
+
 #include <chrono>
 #include <mutex>
 #include <set>
@@ -241,6 +243,7 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_analog_axis", "port", "axis_id", "value"), &LibretroSession::set_analog_axis);
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &LibretroSession::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &LibretroSession::set_pointer);
+	ClassDB::bind_method(D_METHOD("set_lightgun", "port", "position", "buttons"), &LibretroSession::set_lightgun);
 	ClassDB::bind_method(D_METHOD("get_port_devices", "port"), &LibretroSession::get_port_devices);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &LibretroSession::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("get_joypad_button", "port", "button_id"), &LibretroSession::get_joypad_button);
@@ -630,6 +633,7 @@ bool LibretroSession::load_game(const String &p_path) {
 		// a port afterwards (the PCSX ReARMed analog pad, for example).
 		if (controller_port_device) {
 			for (unsigned port = 0; port < MAX_PLAYERS; port++) {
+				port_wiring[port] = RETRO_DEVICE_JOYPAD;
 				controller_port_device(port, RETRO_DEVICE_JOYPAD);
 			}
 		}
@@ -740,6 +744,11 @@ void LibretroSession::stop() {
 		std::lock_guard<std::mutex> input_lock(input_mutex);
 		port_buttons = {};
 		port_axes = {};
+		port_pointer = {};
+		port_pointer_pressed = {};
+		port_wiring = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+		port_lightgun = off_screen_lightgun();
+		port_lightgun_flags = off_screen_lightgun_flags();
 	}
 	{
 		std::lock_guard<std::mutex> lock(rumble_mutex);
@@ -1053,8 +1062,7 @@ void LibretroSession::set_analog_axis(int p_port, int p_axis_id, float p_value) 
 	if (p_axis_id < 0 || p_axis_id >= static_cast<int>(port_axes[p_port].size())) {
 		return;
 	}
-	float clamped = std::clamp(p_value, -1.0f, 1.0f);
-	port_axes[p_port][p_axis_id] = static_cast<int16_t>(clamped * 32767.0f);
+	port_axes[p_port][p_axis_id] = godot_libretro_host::scale_absolute_axis(p_value);
 }
 
 bool LibretroSession::_set_sensor_state(unsigned p_port, enum retro_sensor_action p_action, unsigned p_rate) {
@@ -1104,9 +1112,23 @@ void LibretroSession::set_pointer(int p_port, const Vector2 &p_position, bool p_
 		return;
 	}
 	std::lock_guard<std::mutex> lock(input_mutex);
-	port_pointer[p_port][0] = static_cast<int16_t>(std::clamp(p_position.x, -1.0f, 1.0f) * 32767.0f);
-	port_pointer[p_port][1] = static_cast<int16_t>(std::clamp(p_position.y, -1.0f, 1.0f) * 32767.0f);
+	port_pointer[p_port][0] = godot_libretro_host::scale_absolute_axis(p_position.x);
+	port_pointer[p_port][1] = godot_libretro_host::scale_absolute_axis(p_position.y);
 	port_pointer_pressed[p_port] = p_pressed;
+}
+
+void LibretroSession::set_lightgun(int p_port, const Vector2 &p_position, const Dictionary &p_buttons) {
+	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS)) {
+		return;
+	}
+	const godot_libretro_host::LightgunButtons buttons = lightgun_buttons_from(p_buttons);
+	std::lock_guard<std::mutex> lock(input_mutex);
+	// Off the screen, the aim is the device's out-of-bounds point: a core that
+	// ignores the flag still reads a position it cannot mistake for the middle
+	// of the screen.
+	port_lightgun[p_port][0] = buttons.offscreen ? -32768 : godot_libretro_host::scale_absolute_axis(p_position.x);
+	port_lightgun[p_port][1] = buttons.offscreen ? -32768 : godot_libretro_host::scale_absolute_axis(p_position.y);
+	port_lightgun_flags[p_port] = godot_libretro_host::pack_lightgun_flags(buttons);
 }
 
 void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) {
@@ -1115,6 +1137,7 @@ void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) 
 		return;
 	}
 	ActiveSessionScope active_scope(this);
+	port_wiring[p_port] = p_device;
 	controller_port_device(static_cast<unsigned>(p_port), p_device);
 }
 
@@ -1984,6 +2007,15 @@ int16_t LibretroSession::_read_input(unsigned p_port, unsigned p_device, unsigne
 			case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
 			default: return 0;
 		}
+	}
+	// One gun per port, at index 0, and only where the port is wired to it:
+	// libretro tells cores to poll the base device with the base index, and a
+	// port that carries a pad reports nothing for it. A specialised gun device
+	// keeps the base device in its low bits, so RETRO_DEVICE_MASK is enough.
+	if ((p_device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN && p_index == 0
+			&& (port_wiring[p_port] & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) {
+		return godot_libretro_host::lightgun_value(port_lightgun[p_port][0], port_lightgun[p_port][1],
+				port_lightgun_flags[p_port], p_id);
 	}
 	return 0;
 }

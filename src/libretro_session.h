@@ -22,6 +22,7 @@
 
 #include <libretro.h>
 
+#include "input_flags.h"
 #include "vulkan_context.h"
 
 namespace godot {
@@ -119,6 +120,27 @@ class LibretroSession : public RefCounted {
 	std::deque<int16_t> audio_ring;
 	mutable std::mutex audio_mutex;
 	static constexpr unsigned MAX_PLAYERS = 4;
+	// The device each port was wired to. libretro asks the frontend to declare
+	// them, and a core polls a device only on the port it is wired to.
+	std::array<unsigned, MAX_PLAYERS> port_wiring = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+	// The aim a light gun reports before the caller aims anywhere: the device's
+	// out-of-bounds point, so a core never reads a fictional centre-of-screen
+	// shot with the trigger released.
+	static constexpr std::array<std::array<int16_t, 2>, MAX_PLAYERS> off_screen_lightgun() {
+		std::array<std::array<int16_t, 2>, MAX_PLAYERS> aim = {};
+		for (auto &port : aim) {
+			port[0] = -32768;
+			port[1] = -32768;
+		}
+		return aim;
+	}
+	static constexpr std::array<uint32_t, MAX_PLAYERS> off_screen_lightgun_flags() {
+		std::array<uint32_t, MAX_PLAYERS> flags = {};
+		for (auto &port : flags) {
+			port = godot_libretro_host::LIGHTGUN_OFFSCREEN;
+		}
+		return flags;
+	}
 	// One RetroPad state per multiplayer port. GDScript routes the held
 	// pad (or a future network source) into its cabled port; the core
 	// polls each port independently.
@@ -127,6 +149,11 @@ class LibretroSession : public RefCounted {
 	// Absolute pointer per port, in libretro units (x right, y down).
 	std::array<std::array<int16_t, 2>, MAX_PLAYERS> port_pointer = {};
 	std::array<bool, MAX_PLAYERS> port_pointer_pressed = {};
+	// Light gun aim and buttons per port, in the same absolute units. Until the
+	// caller aims, the gun points off the screen: a core that checks the flag
+	// must not be told the gun is aimed at the middle with the trigger released.
+	std::array<std::array<int16_t, 2>, MAX_PLAYERS> port_lightgun = off_screen_lightgun();
+	std::array<uint32_t, MAX_PLAYERS> port_lightgun_flags = off_screen_lightgun_flags();
 	// Per-port rumble strength (0..1) set by the core through the rumble
 	// interface: 0 = strong (large) motor, 1 = weak (small) motor.
 	std::array<std::array<float, 2>, MAX_PLAYERS> port_rumble = {};
@@ -277,6 +304,9 @@ public:
 	// in the controller's local frame.
 	void set_sensor(int port, const Vector3 &accel, const Vector3 &gyro);
 	void set_pointer(int port, const Vector2 &position, bool pressed);
+	// Buttons are named, not counted: "offscreen", "trigger", "reload", "aux_a",
+	// "aux_b", "aux_c", "start", "select" and the four "dpad_" keys.
+	void set_lightgun(int port, const Vector2 &position, const Dictionary &buttons);
 	Array get_port_devices(int port) const;
 	void set_controller_port_device(int port, unsigned device);
 	bool get_joypad_button(int port, int button_id) const;

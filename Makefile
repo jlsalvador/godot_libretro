@@ -214,7 +214,7 @@ EXT_LIBS := $(foreach a,$(ARCHES),$(foreach v,debug release,build/godot_libretro
 # architecture. It is linked into the extension library as read-only data (see
 # the blob rule below and SConstruct), so a game runs it without a second
 # binary beside it.
-build/core-host/%/godot_libretro: host/core_host.cpp src/vulkan_context.cpp src/vulkan_context.h src/core_host_protocol.h $(LIBRETRO_H) | $$(dummy_ready) $(BOOTLIN_VULKAN)/.headers
+build/core-host/%/godot_libretro: host/core_host.cpp src/vulkan_context.cpp src/vulkan_context.h src/core_host_protocol.h src/input_flags.h $(LIBRETRO_H) | $$(dummy_ready) $(BOOTLIN_VULKAN)/.headers
 	@mkdir -p $(@D)
 	$(call bootlin_cxx,$*) -O2 -s -std=c++17 -fno-exceptions -pthread \
 		-I src -I host -I third_party/libretro-common/include -I $(ROOTDIR)/$(BOOTLIN_VULKAN) \

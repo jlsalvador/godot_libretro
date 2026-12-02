@@ -30,7 +30,7 @@
 #define AUDIO_FRAMES_PER_RUN 800
 #define SAVE_SIZE 32
 #define BIOS_FILE "sample.bios"
-#define DUMMY_STATE_SIZE 24
+#define DUMMY_STATE_SIZE 32
 
 static retro_environment_t environment;
 static retro_video_refresh_t video_refresh;
@@ -42,6 +42,30 @@ static retro_input_state_t input_state;
 static int16_t pointer_x;
 static int16_t pointer_y;
 static bool pointer_pressed;
+/* Last light gun the frontend reported, with the buttons packed in the
+ * protocol's flag order so a suite reads it back from the state. */
+static int16_t lightgun_x;
+static int16_t lightgun_y;
+static uint32_t lightgun_flags;
+/* The light gun flag bits, in the order the frontends pack them; the suites
+ * compare the state, so a drift here shows up loudly. */
+enum {
+  GUN_OFFSCREEN = 1u << 0,
+  GUN_TRIGGER = 1u << 1,
+  GUN_RELOAD = 1u << 2,
+  GUN_AUX_A = 1u << 3,
+  GUN_AUX_B = 1u << 4,
+  GUN_START = 1u << 5,
+  GUN_SELECT = 1u << 6,
+  GUN_DPAD_UP = 1u << 7,
+  GUN_DPAD_DOWN = 1u << 8,
+  GUN_DPAD_LEFT = 1u << 9,
+  GUN_DPAD_RIGHT = 1u << 10,
+  GUN_AUX_C = 1u << 11,
+};
+/* The device each port announced through retro_set_controller_port_device: a
+ * core polls a device on a port only when the frontend wired it there. */
+static unsigned port_device[4];
 
 static bool can_dupe;
 static struct retro_log_callback log_cb;
@@ -89,6 +113,9 @@ void retro_set_input_state(retro_input_state_t cb) {
 }
 
 void retro_init(void) {
+  /* A fresh core starts with no port wired: the frontend announces each one. */
+  for (unsigned port = 0; port < 4; port++)
+    port_device[port] = 0;
   unsigned pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
   environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &pixel_format);
   /* The devices this port accepts: a menu can offer exactly this list. */
@@ -290,6 +317,8 @@ void retro_unload_game(void) {
 /* Dolphin-style cores keep a port disconnected until the frontend sets its
  * device; the frontend must therefore announce the default gamepad itself. */
 void retro_set_controller_port_device(unsigned port, unsigned device) {
+  if (port < 4)
+    port_device[port] = device;
   if (log_cb.log) {
     char message[80];
     snprintf(message, sizeof(message), "dummy: port %u device %u", port,
@@ -304,6 +333,41 @@ void retro_run(void) {
     pointer_x = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
     pointer_y = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
     pointer_pressed = input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+    /* The gun is polled only on a port the frontend wired it to, which is how a
+       core learns it has one; a port left on the default pad reports nothing. */
+    if (port_device[0] != RETRO_DEVICE_LIGHTGUN) {
+      lightgun_x = 0;
+      lightgun_y = 0;
+      lightgun_flags = 0;
+    } else {
+      lightgun_x = input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
+      lightgun_y = input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
+      lightgun_flags = 0;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN))
+        lightgun_flags |= GUN_OFFSCREEN;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER))
+        lightgun_flags |= GUN_TRIGGER;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_RELOAD))
+        lightgun_flags |= GUN_RELOAD;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_A))
+        lightgun_flags |= GUN_AUX_A;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_B))
+        lightgun_flags |= GUN_AUX_B;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START))
+        lightgun_flags |= GUN_START;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SELECT))
+        lightgun_flags |= GUN_SELECT;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_DPAD_UP))
+        lightgun_flags |= GUN_DPAD_UP;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_DPAD_DOWN))
+        lightgun_flags |= GUN_DPAD_DOWN;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_DPAD_LEFT))
+        lightgun_flags |= GUN_DPAD_LEFT;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_DPAD_RIGHT))
+        lightgun_flags |= GUN_DPAD_RIGHT;
+      if (input_state(0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_C))
+        lightgun_flags |= GUN_AUX_C;
+    }
   }
   static int16_t audio[AUDIO_FRAMES_PER_RUN * 2];
   uint64_t counter;
@@ -357,6 +421,10 @@ bool retro_serialize(void *data, size_t size) {
   memcpy(state + 16, &pointer_x, 2);
   memcpy(state + 18, &pointer_y, 2);
   state[20] = pointer_pressed ? 1 : 0;
+  memcpy(state + 21, &lightgun_x, 2);
+  memcpy(state + 23, &lightgun_y, 2);
+  memcpy(state + 25, &lightgun_flags, 4);
+  memset(state + 29, 0, DUMMY_STATE_SIZE - 29);
   return true;
 }
 
@@ -369,6 +437,9 @@ bool retro_unserialize(const void *data, size_t size) {
   memcpy(&pointer_x, state + 16, 2);
   memcpy(&pointer_y, state + 18, 2);
   pointer_pressed = state[20] != 0;
+  memcpy(&lightgun_x, state + 21, 2);
+  memcpy(&lightgun_y, state + 23, 2);
+  memcpy(&lightgun_flags, state + 25, 4);
   return true;
 }
 unsigned retro_api_version(void) {

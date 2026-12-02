@@ -1,5 +1,9 @@
 extends SceneTree
 
+# RETRO_DEVICE_LIGHTGUN from libretro.h: the device a port must be wired to
+# before a core polls the gun on it.
+const RETRO_DEVICE_LIGHTGUN := 4
+
 
 # Drives the test dummy (tests/dummy/dummy_libretro.c) through the
 # extension: the same session paths a real core exercises, minus real
@@ -156,6 +160,78 @@ func _run_test() -> void:
 			failures.append("dummy rumble: strong and weak did not alternate independently (%s, %s)" % [first_rumble, second_rumble])
 	else:
 		failures.append("dummy rumble: no rumble states were sampled")
+	# A light gun port reads the absolute aim and its buttons through its own
+	# device; the dummy, like a real core, polls the gun only on a port the
+	# frontend wired it to, so the port is set first. The buttons are the keys
+	# set_lightgun() names.
+	session.set_controller_port_device(0, RETRO_DEVICE_LIGHTGUN)
+	session.set_lightgun(0, Vector2(0.5, -0.25), {
+		"trigger": true, "aux_b": true, "aux_c": true, "select": true,
+		"dpad_down": true, "dpad_left": true,
+	})
+	session.run_frame()
+	var gun_state := session.create_save_state()
+	if gun_state.size() < 29:
+		failures.append("dummy lightgun: the state is too short (%d bytes)" % gun_state.size())
+	else:
+		var gun_x := gun_state.decode_s16(21)
+		var gun_y := gun_state.decode_s16(23)
+		var gun_flags := gun_state.decode_u32(25)
+		# trigger, aux B, aux C, select, dpad down and left.
+		var expected_gun_flags := (1 << 1) | (1 << 4) | (1 << 11) | (1 << 6) | (1 << 8) | (1 << 9)
+		if gun_x < 16000 or gun_y > -8000 or gun_flags != expected_gun_flags:
+			failures.append("dummy lightgun: expected x>16000 y<-8000 flags=%d, got x=%d y=%d flags=%d" % [
+				expected_gun_flags, gun_x, gun_y, gun_flags])
+		# A port the session does not have must not touch another port's gun,
+		# however many buttons it is asked to press.
+		session.set_lightgun(4, Vector2(-1.0, -1.0), {"trigger": true, "offscreen": true})
+		session.run_frame()
+		var unchanged_state := session.create_save_state()
+		if unchanged_state.size() >= 29 and unchanged_state.decode_u32(25) != expected_gun_flags:
+			failures.append("dummy lightgun: an out-of-range port must not touch another port's gun")
+	# An aim at the far corner is still on the screen: the device reserves
+	# -0x8000 for out-of-bounds, so the edge arrives as -0x7fff.
+	session.set_lightgun(0, Vector2(-1.0, 1.0), {})
+	session.run_frame()
+	gun_state = session.create_save_state()
+	if gun_state.size() >= 29:
+		var edge_x := gun_state.decode_s16(21)
+		var edge_y := gun_state.decode_s16(23)
+		if edge_x != -32767 or edge_y != 32767:
+			failures.append("dummy lightgun: the screen edge should arrive as -0x7fff..0x7fff, got x=%d y=%d" % [
+				edge_x, edge_y])
+	# A NaN aim is not a coordinate: it leaves the device centered instead of
+	# reaching the core as an undefined conversion, and an analog axis follows
+	# the same rule.
+	session.set_analog_axis(0, 0, NAN)
+	if session.get_analog_axis(0, 0) != 0.0:
+		failures.append("dummy analog: a NaN axis should arrive centered, got %f" % session.get_analog_axis(0, 0))
+	session.set_lightgun(0, Vector2(NAN, NAN), {})
+	session.run_frame()
+	gun_state = session.create_save_state()
+	if gun_state.size() >= 29:
+		var nan_x := gun_state.decode_s16(21)
+		var nan_y := gun_state.decode_s16(23)
+		if nan_x != 0 or nan_y != 0:
+			failures.append("dummy lightgun: a NaN aim should arrive centered, got x=%d y=%d" % [nan_x, nan_y])
+	# An aim off the screen is a flag of its own, and the buttons travel with
+	# it: the position becomes the device's out-of-bounds point, which a core
+	# reads as -0x8000 in both axes.
+	session.set_lightgun(0, Vector2(0.0, 0.0), {"offscreen": true, "reload": true})
+	session.run_frame()
+	gun_state = session.create_save_state()
+	if gun_state.size() < 29:
+		failures.append("dummy lightgun: the offscreen state is too short (%d bytes)" % gun_state.size())
+	else:
+		var offscreen_x := gun_state.decode_s16(21)
+		var offscreen_y := gun_state.decode_s16(23)
+		var offscreen_flags := gun_state.decode_u32(25)
+		# offscreen and reload, no other button.
+		var expected_offscreen_flags := 1 | (1 << 2)
+		if offscreen_flags != expected_offscreen_flags or offscreen_x != -32768 or offscreen_y != -32768:
+			failures.append("dummy lightgun: expected flags=%d and -0x8000 aim for an offscreen shot, got flags=%d x=%d y=%d" % [
+				expected_offscreen_flags, offscreen_flags, offscreen_x, offscreen_y])
+
 	# Save states: the dummy's state is its counters and its first video
 	# byte carries them, so a restored state must reproduce the frame
 	# seen thirty runs after the capture.
