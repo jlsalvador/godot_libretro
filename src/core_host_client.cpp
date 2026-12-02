@@ -195,6 +195,14 @@ void CoreHostClient::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &CoreHostClient::set_pointer);
 	ClassDB::bind_method(D_METHOD("set_lightgun", "port", "position", "buttons"), &CoreHostClient::set_lightgun);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &CoreHostClient::set_controller_port_device);
+	ClassDB::bind_method(D_METHOD("has_disk_control"), &CoreHostClient::has_disk_control);
+	ClassDB::bind_method(D_METHOD("set_disk_ejected", "ejected"), &CoreHostClient::set_disk_ejected);
+	ClassDB::bind_method(D_METHOD("is_disk_ejected"), &CoreHostClient::is_disk_ejected);
+	ClassDB::bind_method(D_METHOD("get_disk_index"), &CoreHostClient::get_disk_index);
+	ClassDB::bind_method(D_METHOD("get_disk_count"), &CoreHostClient::get_disk_count);
+	ClassDB::bind_method(D_METHOD("set_disk_index", "index"), &CoreHostClient::set_disk_index);
+	ClassDB::bind_method(D_METHOD("get_disk_info"), &CoreHostClient::get_disk_info);
+	ClassDB::bind_method(D_METHOD("replace_disk", "path"), &CoreHostClient::replace_disk);
 	ClassDB::bind_method(D_METHOD("create_save_state"), &CoreHostClient::create_save_state);
 	ClassDB::bind_method(D_METHOD("restore_save_state", "state"), &CoreHostClient::restore_save_state);
 	ClassDB::bind_method(D_METHOD("get_rumble", "port"), &CoreHostClient::get_rumble);
@@ -226,6 +234,7 @@ void CoreHostClient::set_save_directory(const String &p_path) {
 }
 
 void CoreHostClient::set_error(const std::string &p_error) {
+	std::lock_guard<std::mutex> error_lock(error_mutex);
 	last_error = p_error;
 }
 
@@ -342,7 +351,10 @@ bool CoreHostClient::spawn_host() {
 		std::lock_guard<std::mutex> lock(host_mutex);
 		child_pid = pid;
 	}
-	socket_fd = fds[0];
+	{
+		std::lock_guard<std::recursive_mutex> io_lock(socket_mutex);
+		socket_fd = fds[0];
+	}
 	timeval timeout = { 2, 0 };
 	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -351,6 +363,13 @@ bool CoreHostClient::spawn_host() {
 }
 
 bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32_t p_size) {
+	// A frame of input must never wait for a save state or a disc swap: with the
+	// socket busy this frame is dropped and the next one carries the state. A
+	// request already owns the lock on this thread, so its send always proceeds.
+	std::unique_lock<std::recursive_mutex> io_lock(socket_mutex, std::try_to_lock);
+	if (!io_lock.owns_lock()) {
+		return false;
+	}
 	if (!connected || socket_fd < 0) {
 		return false;
 	}
@@ -381,18 +400,28 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 	return p_size == 0 || write_all(p_data, p_size);
 }
 
-bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status, std::vector<uint8_t> &r_body) {
+bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status,
+		std::vector<uint8_t> &r_body, const timeval *p_timeout) {
+	std::lock_guard<std::recursive_mutex> io_lock(socket_mutex);
 	// A save state can be over a hundred megabytes (a disc-based core's
 	// state measured 116 MB) and the core needs seconds to serialize or
 	// restore it: the generic two-second socket timeout would abandon a
-	// request that is still running.
-	const bool bulk = p_command == CMD_SAVE_STATE || p_command == CMD_RESTORE_STATE;
-	const timeval io_timeout = bulk ? timeval{ 30, 0 } : timeval{ 2, 0 };
+	// request that is still running. The tray commands go through the same
+	// wait: opening the tray is where a core spins its disc down, inserting one
+	// makes it spin up and a swap opens a new image, which a slow card makes as
+	// slow as a state.
+	const bool bulk = p_command == CMD_SAVE_STATE || p_command == CMD_RESTORE_STATE
+			|| p_command == CMD_SET_DISK_EJECTED || p_command == CMD_SET_DISK_INDEX
+			|| p_command == CMD_REPLACE_DISK;
+	const timeval io_timeout = p_timeout ? *p_timeout : (bulk ? timeval{ 30, 0 } : timeval{ 2, 0 });
 	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
 	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
 	if (!send_message(p_command, p_data, p_size)) {
-		set_error("the core host connection is closed");
+		if (!has_error()) {
+			set_error("the core host connection is closed");
+		}
 		connected = false;
+		set_short_io_timeout();
 		return false;
 	}
 	auto read_all = [&](void *data, size_t size) {
@@ -409,28 +438,61 @@ bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_
 	};
 	Reply reply = {};
 	if (!read_all(&reply, sizeof(reply))) {
-		if (last_error.empty()) {
+		if (!has_error()) {
 			set_error("the core host did not answer");
 		}
 		connected = false;
+		set_short_io_timeout();
 		return false;
 	}
 	r_body.resize(reply.size);
 	if (reply.size > 0 && !read_all(r_body.data(), r_body.size())) {
 		set_error("the core host reply was truncated");
 		connected = false;
+		set_short_io_timeout();
 		return false;
 	}
 	r_status = reply.status;
+	set_short_io_timeout();
 	return true;
 }
 
-void CoreHostClient::flush_input() {
-	if (!input_dirty || !connected) {
+void CoreHostClient::set_short_io_timeout() {
+	if (socket_fd < 0) {
 		return;
 	}
-	input_dirty = false;
-	send_message(CMD_INPUT, &input, sizeof(input));
+	const timeval io_timeout = { 2, 0 };
+	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
+}
+
+void CoreHostClient::flush_input() {
+	// The sends happen with the pad lock held: a setter that runs in between would
+	// send a newer state first and this snapshot would then overwrite it. The
+	// socket send never blocks (it drops the frame when the socket is busy), so
+	// holding the lock costs nothing a game thread would notice.
+	std::lock_guard<std::mutex> input_lock(input_mutex);
+	if (!connected) {
+		return;
+	}
+	if (input_dirty) {
+		input_dirty = false;
+		if (!send_message(CMD_INPUT, &input, sizeof(input))) {
+			// The socket was busy with a request, so this frame never went out: keep
+			// the state pending, or a press made during a save state or a disc swap
+			// would be lost for good.
+			input_dirty = true;
+		}
+	}
+	if (pointer_pending) {
+		pointer_pending = !send_message(CMD_POINTER, &last_pointer, sizeof(last_pointer));
+	}
+	if (lightgun_pending) {
+		lightgun_pending = !send_message(CMD_LIGHTGUN, &last_lightgun, sizeof(last_lightgun));
+	}
+	if (sensor_pending) {
+		sensor_pending = !send_message(CMD_SENSOR, &last_sensor, sizeof(last_sensor));
+	}
 }
 
 void CoreHostClient::start_worker(LoadState p_state, const std::string &p_path) {
@@ -499,11 +561,30 @@ bool CoreHostClient::load_core_on_host(const std::string &p_path) {
 	int32_t status = 0;
 	std::vector<uint8_t> body;
 	if (!request(CMD_HELLO, nullptr, 0, status, body) || status != STATUS_OK) {
-		set_error("the core host rejected the protocol");
+		if (!has_error()) {
+			set_error("the core host rejected the protocol");
+		}
+		return false;
+	}
+	// A host binary from another build (set_host_path points at a file outside
+	// the extension) speaks whatever version it was built with: refuse it here
+	// instead of letting an unknown command fail much later.
+	uint32_t host_version = 0;
+	if (body.size() == sizeof(host_version)) {
+		memcpy(&host_version, body.data(), sizeof(host_version));
+	}
+	if (host_version != PROTOCOL_VERSION) {
+		set_error("The core host speaks protocol version " + std::to_string(host_version)
+				+ ", this extension needs " + std::to_string(PROTOCOL_VERSION) + ".");
+		// Nothing else will be sent to it: drop the connection and the child so a
+		// retry starts clean instead of overwriting a live descriptor.
+		close_socket();
+		kill_host();
+		connected = false;
 		return false;
 	}
 	if (!request(CMD_LOAD_CORE, p_path.data(), static_cast<uint32_t>(p_path.size()), status, body) || status != STATUS_OK) {
-		if (last_error.empty()) {
+		if (!has_error()) {
 			set_error(body.empty() ? "could not load the core" : std::string(reinterpret_cast<char *>(body.data()), body.size()));
 		}
 		return false;
@@ -539,10 +620,17 @@ bool CoreHostClient::load_game_on_host(const std::string &p_path) {
 		return false;
 	}
 	flush_input();
+	// A core that installs the disk-control interface while loading the game has
+	// none before it: forget whatever the previous answer was.
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_cache = Dictionary();
+		disk_info_known = false;
+	}
 	int32_t status = 0;
 	std::vector<uint8_t> body;
 	if (!request(CMD_LOAD_GAME, p_path.data(), static_cast<uint32_t>(p_path.size()), status, body) || status != STATUS_OK) {
-		if (last_error.empty()) {
+		if (!has_error()) {
 			set_error(body.empty() ? "the core rejected the content" : std::string(reinterpret_cast<char *>(body.data()), body.size()));
 		}
 		return false;
@@ -561,7 +649,7 @@ bool CoreHostClient::load_game_on_host(const std::string &p_path) {
 
 bool CoreHostClient::begin_load(const String &p_path) {
 	stop();
-	last_error.clear();
+	set_error(std::string());
 	core_name.clear();
 	core_version.clear();
 	core_extensions.clear();
@@ -620,6 +708,13 @@ bool CoreHostClient::load_game(const String &p_path) {
 }
 
 void CoreHostClient::run_frame() {
+	// A core can move the tray by itself; refresh what a HUD reads at half a
+	// second, cheaply, by dropping the cache instead of asking every frame.
+	if (++frames_since_tray_query >= 30) {
+		frames_since_tray_query = 0;
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_known = false;
+	}
 	flush_input();
 }
 
@@ -638,27 +733,42 @@ void CoreHostClient::stop() {
 	load_state.store(LOAD_IDLE);
 	if (!loading && connected && game_loaded) {
 		// A core can hang in its own teardown; do not block the game for the
-		// generic socket timeout, give it a short grace period and kill it.
-		timeval previous = {};
-		socklen_t length = sizeof(previous);
-		getsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &previous, &length);
-		timeval grace = { 0, 750000 };
-		setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &grace, sizeof(grace));
-		int32_t status = 0;
-		std::vector<uint8_t> body;
-		request(CMD_STOP, nullptr, 0, status, body);
-		if (socket_fd >= 0) {
-			setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &previous, sizeof(previous));
+		// generic socket timeout, give it a short grace period and kill it. The
+		// grace is passed to the request, which is the call that owns the socket
+		// timeout. Another thread may be mid-request: rather than wait for its
+		// timeout, skip the graceful stop and let the kill below break it.
+		std::unique_lock<std::recursive_mutex> io_lock(socket_mutex, std::try_to_lock);
+		if (io_lock.owns_lock()) {
+			int32_t status = 0;
+			std::vector<uint8_t> body;
+			const timeval grace = { 0, 750000 };
+			request(CMD_STOP, nullptr, 0, status, body, &grace);
 		}
 	}
-	close_socket();
+	// Kill before closing: a reader blocked on the socket gets EOF at once
+	// instead of waiting out a request that will never be answered.
 	kill_host();
+	close_socket();
 	connected = false;
 	core_loaded = false;
 	game_loaded = false;
+	// The tray belonged to the core that just stopped: asking again is the only
+	// honest answer for the next one.
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_cache = Dictionary();
+		disk_info_known = false;
+	}
 }
 
 void CoreHostClient::close_socket() {
+	std::lock_guard<std::recursive_mutex> io_lock(socket_mutex);
+	// Every disconnect passes here: the tray belonged to the host that is gone.
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_cache = Dictionary();
+		disk_info_known = false;
+	}
 	if (socket_fd >= 0) {
 		::close(socket_fd);
 		socket_fd = -1;
@@ -667,6 +777,7 @@ void CoreHostClient::close_socket() {
 }
 
 void CoreHostClient::kill_host() {
+	std::lock_guard<std::mutex> host_lock(host_mutex);
 	if (child_pid <= 0) {
 		return;
 	}
@@ -685,6 +796,7 @@ void CoreHostClient::kill_host() {
 }
 
 bool CoreHostClient::is_alive() {
+	std::lock_guard<std::mutex> host_lock(host_mutex);
 	if (child_pid <= 0) {
 		return false;
 	}
@@ -694,7 +806,7 @@ bool CoreHostClient::is_alive() {
 		child_pid = -1;
 		connected = false;
 		game_loaded = false;
-		if (last_error.empty()) {
+		if (!has_error()) {
 			set_error("the core host stopped");
 		}
 		return false;
@@ -801,6 +913,7 @@ bool CoreHostClient::set_joypad_button(int p_port, int p_button_id, bool p_press
 	if (p_port < 0 || p_port >= 4 || p_button_id < 0 || p_button_id >= 16) {
 		return false;
 	}
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	if (p_pressed) {
 		input.buttons[p_port] |= 1u << p_button_id;
 	} else {
@@ -814,6 +927,7 @@ bool CoreHostClient::set_analog_axis(int p_port, int p_axis_id, float p_value) {
 	if (p_port < 0 || p_port >= 4 || p_axis_id < 0 || p_axis_id >= 4) {
 		return false;
 	}
+	std::lock_guard<std::mutex> input_lock(input_mutex);
 	input.axes[p_port][p_axis_id] = scale_absolute_axis(p_value);
 	input_dirty = true;
 	return true;
@@ -832,7 +946,13 @@ void CoreHostClient::set_sensor(int p_port, const Vector3 &p_accel, const Vector
 	state.gyro[1] = static_cast<float>(p_gyro.y);
 	state.gyro[2] = static_cast<float>(p_gyro.z);
 	// Fire and forget: one message per frame, no reply to wait for.
-	send_message(CMD_SENSOR, &state, sizeof(state));
+	// Fire and forget, with the same retry as the rest of the devices: a sample
+	// lost to a busy socket would leave the motion stale without a word.
+	if (!send_message(CMD_SENSOR, &state, sizeof(state))) {
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		last_sensor = state;
+		sensor_pending = true;
+	}
 }
 
 void CoreHostClient::set_pointer(int p_port, const Vector2 &p_position, bool p_pressed) {
@@ -844,8 +964,17 @@ void CoreHostClient::set_pointer(int p_port, const Vector2 &p_position, bool p_p
 	state.x = scale_absolute_axis(p_position.x);
 	state.y = scale_absolute_axis(p_position.y);
 	state.pressed = p_pressed ? 1 : 0;
-	// Fire and forget: one message per frame, no reply to wait for.
-	send_message(CMD_POINTER, &state, sizeof(state));
+	{
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		last_pointer = state;
+	}
+	// Fire and forget: one message per frame, no reply to wait for. If the socket
+	// is busy with a request, the state stays pending and flush_input() resends
+	// it, so an aim reported once is not lost.
+	if (!send_message(CMD_POINTER, &state, sizeof(state))) {
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		pointer_pending = true;
+	}
 }
 
 void CoreHostClient::set_lightgun(int p_port, const Vector2 &p_position, const Dictionary &p_buttons) {
@@ -861,8 +990,169 @@ void CoreHostClient::set_lightgun(int p_port, const Vector2 &p_position, const D
 	state.x = buttons.offscreen ? -32768 : scale_absolute_axis(p_position.x);
 	state.y = buttons.offscreen ? -32768 : scale_absolute_axis(p_position.y);
 	state.flags = pack_lightgun_flags(buttons);
-	// Fire and forget: one message per frame, no reply to wait for.
-	send_message(CMD_LIGHTGUN, &state, sizeof(state));
+	{
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		last_lightgun = state;
+	}
+	// Fire and forget: one message per frame, no reply to wait for. A busy socket
+	// leaves the state pending for flush_input(), so a shot reported once is not
+	// lost.
+	if (!send_message(CMD_LIGHTGUN, &state, sizeof(state))) {
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		lightgun_pending = true;
+	}
+}
+
+bool CoreHostClient::request_ok(uint32_t p_command, const void *p_data, uint32_t p_size, std::vector<uint8_t> &r_body) {
+	int32_t status = 0;
+	if (!request(p_command, p_data, p_size, status, r_body)) {
+		return false;
+	}
+	if (status != STATUS_OK) {
+		// The host explains a refusal, so the caller can read it back instead of
+		// guessing why the tray did not move.
+		set_error(r_body.empty() ? std::string("The core host refused the command.")
+				: std::string(reinterpret_cast<char *>(r_body.data()), r_body.size()));
+		return false;
+	}
+	return true;
+}
+
+bool CoreHostClient::set_disk_ejected(bool p_ejected) {
+	if (!connected) {
+		return false;
+	}
+	const DiskEject request_data = { p_ejected ? 1u : 0u };
+	std::vector<uint8_t> body;
+	const bool done = request_ok(CMD_SET_DISK_EJECTED, &request_data, sizeof(request_data), body);
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_known = false;
+	}
+	return done;
+}
+
+bool CoreHostClient::set_disk_index(int p_index) {
+	if (!connected) {
+		return false;
+	}
+	if (p_index < 0) {
+		set_error("A disc index cannot be negative.");
+		return false;
+	}
+	const DiskIndex request_data = { static_cast<uint32_t>(p_index) };
+	std::vector<uint8_t> body;
+	const bool done = request_ok(CMD_SET_DISK_INDEX, &request_data, sizeof(request_data), body);
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_known = false;
+	}
+	return done;
+}
+
+Dictionary CoreHostClient::get_disk_info() {
+	Dictionary info;
+	if (!connected) {
+		return info;
+	}
+	// A refused query leaves last_error alone, so a menu that asks for the tray
+	// does not look like a failed command nor hide the previous failure. A
+	// transport failure still reports itself, like any other request.
+	int32_t status = 0;
+	std::vector<uint8_t> body;
+	if (!request(CMD_GET_DISK_INFO, nullptr, 0, status, body)) {
+		// A transport failure is not an answer: leave the cache alone so the next
+		// question asks again.
+		return info;
+	}
+	if (status != STATUS_OK || body.size() != sizeof(DiskInfo)) {
+		// Only a refusal the host explains ("this core has no disc tray") is an
+		// answer worth caching: anything else (a reply of the wrong size, or an
+		// error without a reason) may clear up on the next question.
+		if (status == STATUS_ERROR && !body.empty()) {
+			std::lock_guard<std::mutex> tray_lock(tray_mutex);
+			disk_info_cache = Dictionary();
+			disk_info_known = true;
+		}
+		return info;
+	}
+	DiskInfo state = {};
+	memcpy(&state, body.data(), sizeof(state));
+	info["count"] = static_cast<int64_t>(state.count);
+	info["index"] = static_cast<int64_t>(state.index);
+	info["ejected"] = state.ejected != 0;
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_cache = info;
+		disk_info_known = true;
+	}
+	return info;
+}
+
+Dictionary CoreHostClient::tray() {
+	if (!connected) {
+		// Nothing to answer from: the host is gone, and a tray from a dead
+		// process would be a lie.
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_cache = Dictionary();
+		disk_info_known = false;
+		return disk_info_cache;
+	}
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		if (disk_info_known) {
+			return disk_info_cache;
+		}
+	}
+	// The question goes out without the tray lock, but never waiting for a busy
+	// socket: a save state or a disc swap in flight would freeze the game, and the
+	// cached answer stands until the next call.
+	{
+		std::unique_lock<std::recursive_mutex> io_lock(socket_mutex, std::try_to_lock);
+		if (io_lock.owns_lock()) {
+			get_disk_info();
+		}
+	}
+	std::lock_guard<std::mutex> tray_lock(tray_mutex);
+	return disk_info_cache;
+}
+
+bool CoreHostClient::has_disk_control() {
+	return !tray().is_empty();
+}
+
+bool CoreHostClient::is_disk_ejected() {
+	return bool(tray().get("ejected", false));
+}
+
+int CoreHostClient::get_disk_index() {
+	return static_cast<int>(int64_t(tray().get("index", -1)));
+}
+
+int CoreHostClient::get_disk_count() {
+	return static_cast<int>(int64_t(tray().get("count", 0)));
+}
+
+bool CoreHostClient::replace_disk(const String &p_path) {
+	if (!connected) {
+		return false;
+	}
+	if (p_path.is_empty()) {
+		set_error("Name the disc image to insert.");
+		return false;
+	}
+	// The host opens the file itself, so it gets a filesystem path even when
+	// the caller handed over a res:// or user:// one.
+	const String disk_path = ProjectSettings::get_singleton()->globalize_path(p_path);
+	const CharString bytes = disk_path.utf8();
+	const auto length = static_cast<uint32_t>(bytes.length());
+	std::vector<uint8_t> body;
+	const bool done = request_ok(CMD_REPLACE_DISK, bytes.get_data(), length, body);
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_known = false;
+	}
+	return done;
 }
 
 bool CoreHostClient::set_controller_port_device(int p_port, unsigned p_device) {
@@ -887,7 +1177,7 @@ PackedByteArray CoreHostClient::create_save_state() {
 	int32_t status = 0;
 	std::vector<uint8_t> body;
 	if (!request(CMD_SAVE_STATE, nullptr, 0, status, body) || status != STATUS_OK) {
-		if (last_error.empty() && !body.empty()) {
+		if (!has_error() && !body.empty()) {
 			set_error(std::string(reinterpret_cast<char *>(body.data()), body.size()));
 		}
 		return result;
@@ -908,6 +1198,11 @@ bool CoreHostClient::restore_save_state(const PackedByteArray &p_state) {
 	std::vector<uint8_t> body;
 	if (!request(CMD_RESTORE_STATE, p_state.ptr(), static_cast<uint32_t>(p_state.size()), status, body) || status != STATUS_OK) {
 		return false;
+	}
+	// A state carries the disc that was inserted: the cached tray is stale now.
+	{
+		std::lock_guard<std::mutex> tray_lock(tray_mutex);
+		disk_info_known = false;
 	}
 	return true;
 }
@@ -1049,5 +1344,11 @@ String CoreHostClient::get_core_extensions() const {
 }
 
 String CoreHostClient::get_last_error() const {
+	std::lock_guard<std::mutex> error_lock(error_mutex);
 	return String(last_error.c_str());
+}
+
+bool CoreHostClient::has_error() const {
+	std::lock_guard<std::mutex> error_lock(error_mutex);
+	return !last_error.empty();
 }

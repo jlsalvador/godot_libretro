@@ -244,6 +244,14 @@ void LibretroSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sensor", "port", "accel", "gyro"), &LibretroSession::set_sensor);
 	ClassDB::bind_method(D_METHOD("set_pointer", "port", "position", "pressed"), &LibretroSession::set_pointer);
 	ClassDB::bind_method(D_METHOD("set_lightgun", "port", "position", "buttons"), &LibretroSession::set_lightgun);
+	ClassDB::bind_method(D_METHOD("has_disk_control"), &LibretroSession::has_disk_control);
+	ClassDB::bind_method(D_METHOD("set_disk_ejected", "ejected"), &LibretroSession::set_disk_ejected);
+	ClassDB::bind_method(D_METHOD("is_disk_ejected"), &LibretroSession::is_disk_ejected);
+	ClassDB::bind_method(D_METHOD("get_disk_index"), &LibretroSession::get_disk_index);
+	ClassDB::bind_method(D_METHOD("get_disk_count"), &LibretroSession::get_disk_count);
+	ClassDB::bind_method(D_METHOD("get_disk_info"), &LibretroSession::get_disk_info);
+	ClassDB::bind_method(D_METHOD("set_disk_index", "index"), &LibretroSession::set_disk_index);
+	ClassDB::bind_method(D_METHOD("replace_disk", "path"), &LibretroSession::replace_disk);
 	ClassDB::bind_method(D_METHOD("get_port_devices", "port"), &LibretroSession::get_port_devices);
 	ClassDB::bind_method(D_METHOD("set_controller_port_device", "port", "device"), &LibretroSession::set_controller_port_device);
 	ClassDB::bind_method(D_METHOD("get_joypad_button", "port", "button_id"), &LibretroSession::get_joypad_button);
@@ -570,6 +578,11 @@ bool LibretroSession::load_game(const String &p_path) {
 		return false;
 	}
 	if (game_loaded) {
+		// The disk-control interface is a registration of the core, not of the
+		// game: libretro asks for it in retro_init, so it survives a game change
+		// (a core that installs it per game registers again on the next load).
+		// Only stopping the core drops it, and no callback runs until the next
+		// game is loaded, so a per-game installation cannot reach freed state.
 		_save_save_ram();
 		ActiveSessionScope active_scope(this);
 		// The core stops its emulation threads in retro_unload_game; the
@@ -578,6 +591,13 @@ bool LibretroSession::load_game(const String &p_path) {
 		core_unload_game();
 		game_loaded = false;
 		_stop_hw_render();
+		if (disk_control_from_load) {
+			// The interface was installed by the game that just went away, so it
+			// goes with it; the next game installs its own.
+			disk_control = {};
+			disk_control_taken = false;
+			disk_control_from_load = false;
+		}
 		if (core_context_zombie) {
 			last_error = "The previous core did not shut down its context.";
 			return false;
@@ -618,7 +638,10 @@ bool LibretroSession::load_game(const String &p_path) {
 	game.size = wants_data ? static_cast<size_t>(rom_data.size()) : 0;
 	{
 		ActiveSessionScope active_scope(this);
-		if (!core_load_game(&game)) {
+		in_load_game_callback = true;
+		const bool loaded = core_load_game(&game);
+		in_load_game_callback = false;
+		if (!loaded) {
 			last_error = "Libretro core rejected the ROM.";
 			// A core can take a hardware render device before rejecting the
 			// ROM; drop the request so a later load starts from a clean one.
@@ -735,6 +758,12 @@ void LibretroSession::stop() {
 	hw_readback_error.clear();
 	pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 	rumble_interface_taken = false;
+	disk_control = {};
+	disk_control_taken = false;
+	disk_control_from_load = false;
+	disk_image_path.clear();
+	disk_image_data.clear();
+	retired_disk_images.clear();
 	frames_per_second = 60.0;
 	audio_sample_rate = 48000.0;
 	save_directory_core.clear();
@@ -1131,6 +1160,239 @@ void LibretroSession::set_lightgun(int p_port, const Vector2 &p_position, const 
 	port_lightgun_flags[p_port] = godot_libretro_host::pack_lightgun_flags(buttons);
 }
 
+bool LibretroSession::has_disk_control() const {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	return disk_control_taken;
+}
+
+bool LibretroSession::set_disk_ejected(bool p_ejected) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!game_loaded) {
+		last_error = "No game is loaded.";
+		return false;
+	}
+	if (!disk_control_taken || !core_initialized || !disk_control.set_eject_state) {
+		last_error = "This core has no disc tray.";
+		return false;
+	}
+	ActiveSessionScope active_scope(this);
+	if (!disk_control.set_eject_state(p_ejected)) {
+		last_error = "The core refused the tray change.";
+		return false;
+	}
+	return true;
+}
+
+bool LibretroSession::is_disk_ejected() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	// The registration outlives a game, but its callbacks only run while one is
+	// loaded: a core that installs the interface per game frees its own state on
+	// unload, and calling it between games would reach freed memory.
+	if (!disk_control_taken || !core_initialized || !game_loaded || !disk_control.get_eject_state) {
+		return false;
+	}
+	ActiveSessionScope active_scope(this);
+	return disk_control.get_eject_state();
+}
+
+int LibretroSession::get_disk_index() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!disk_control_taken || !core_initialized || !game_loaded || !disk_control.get_image_index) {
+		return -1;
+	}
+	ActiveSessionScope active_scope(this);
+	return static_cast<int>(disk_control.get_image_index());
+}
+
+int LibretroSession::get_disk_count() {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!disk_control_taken || !core_initialized || !game_loaded || !disk_control.get_num_images) {
+		return 0;
+	}
+	ActiveSessionScope active_scope(this);
+	return static_cast<int>(disk_control.get_num_images());
+}
+
+LibretroSession::DiskControl LibretroSession::fold_disk_control(const retro_disk_control_callback &p_callback) {
+	DiskControl control;
+	control.set_eject_state = p_callback.set_eject_state;
+	control.get_eject_state = p_callback.get_eject_state;
+	control.get_image_index = p_callback.get_image_index;
+	control.set_image_index = p_callback.set_image_index;
+	control.get_num_images = p_callback.get_num_images;
+	control.replace_image_index = p_callback.replace_image_index;
+	return control;
+}
+
+LibretroSession::DiskControl LibretroSession::fold_disk_control(const retro_disk_control_ext_callback &p_callback) {
+	DiskControl control;
+	control.set_eject_state = p_callback.set_eject_state;
+	control.get_eject_state = p_callback.get_eject_state;
+	control.get_image_index = p_callback.get_image_index;
+	control.set_image_index = p_callback.set_image_index;
+	control.get_num_images = p_callback.get_num_images;
+	control.replace_image_index = p_callback.replace_image_index;
+	return control;
+}
+
+void LibretroSession::close_disk_tray() {
+	// Closing after a failure must not replace the reason the swap failed.
+	if (disk_control.set_eject_state) {
+		disk_control.set_eject_state(false);
+	}
+}
+
+Dictionary LibretroSession::get_disk_info() {
+	Dictionary info;
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!disk_control_taken || !core_initialized) {
+		return info;
+	}
+	// The interface is registered, so the tray is known; without a loaded game
+	// its callbacks are not safe to call and the tray reports as empty. The
+	// answer matches the client, which asks the same question over the wire.
+	info["count"] = static_cast<int64_t>(0);
+	info["index"] = static_cast<int64_t>(-1);
+	info["ejected"] = false;
+	if (!game_loaded) {
+		return info;
+	}
+	ActiveSessionScope active_scope(this);
+	info["count"] = static_cast<int64_t>(disk_control.get_num_images ? disk_control.get_num_images() : 0);
+	info["index"] = static_cast<int64_t>(disk_control.get_image_index ? static_cast<int>(disk_control.get_image_index()) : -1);
+	info["ejected"] = disk_control.get_eject_state && disk_control.get_eject_state();
+	return info;
+}
+
+bool LibretroSession::set_disk_index(int p_index) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!game_loaded) {
+		last_error = "No game is loaded.";
+		return false;
+	}
+	if (!disk_control_taken || !core_initialized || !disk_control.set_image_index) {
+		last_error = "This core has no disc tray.";
+		return false;
+	}
+	if (p_index < 0) {
+		last_error = "A disc index cannot be negative.";
+		return false;
+	}
+	ActiveSessionScope active_scope(this);
+	// The interface only accepts an index while the tray is open; the caller
+	// drives the ejection, so the console sees a physical disc change.
+	if (!disk_control.set_image_index(static_cast<unsigned>(p_index))) {
+		last_error = "The core refused the disc index.";
+		return false;
+	}
+	return true;
+}
+
+bool LibretroSession::replace_disk(const String &p_path) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	if (!game_loaded) {
+		last_error = "No game is loaded.";
+		return false;
+	}
+	if (!disk_control_taken || !core_initialized || !disk_control.replace_image_index) {
+		last_error = "This core has no disc tray.";
+		return false;
+	}
+	if (p_path.is_empty()) {
+		last_error = "Name the disc image to insert.";
+		return false;
+	}
+	ActiveSessionScope active_scope(this);
+	// The slot and the count are read before the tray opens: an open tray may
+	// report "no image", which would send the new disc to the first slot instead
+	// of the one the game is on.
+	unsigned index = disk_control.get_image_index ? disk_control.get_image_index() : 0;
+	const unsigned count = disk_control.get_num_images ? disk_control.get_num_images() : 0;
+	// The physical sequence of a disc change starts by opening the tray, and the
+	// interface replaces an image only in an open one: a refused ejection stops
+	// the swap instead of touching the core anyway.
+	if (!set_disk_ejected(true)) {
+		return false;
+	}
+	// The core opens game.path itself, so it gets a filesystem path even when
+	// the caller handed over a res:// or user:// one. Both the path and the bytes
+	// stay local until the core accepts them: publishing them first would free the
+	// previous image while the core may still hold its pointer.
+	const String disk_path = ProjectSettings::get_singleton()->globalize_path(p_path);
+	std::string new_path = disk_path.utf8().get_data();
+	PackedByteArray new_data;
+	// The interface takes the same game info retro_load_game does: the API wants
+	// the content in info.data unless the core declares need_fullpath, and past
+	// the cap the image is offered by path only, exactly like a ROM.
+	if (!core_needs_fullpath) {
+		// The bytes come from the resource, exactly as load_game() reads the ROM:
+		// an exported game keeps its discs in the pack, where only the res://
+		// path resolves. info.path still carries the filesystem path a core opens.
+		Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+		if (file.is_null()) {
+			last_error = "Could not open the new disk image: " + std::string(disk_path.utf8().get_data());
+			close_disk_tray();
+			return false;
+		}
+		const uint64_t file_size = file->get_length();
+		if (file_size == 0) {
+			last_error = "The disc image is empty.";
+			close_disk_tray();
+			return false;
+		}
+		if (file_size > ROM_DATA_CAP) {
+			// The core reads its content from memory, so a path alone is not a disc:
+			// refuse it instead of handing over an empty image.
+			last_error = "Content is too large for the in-memory path.";
+			close_disk_tray();
+			return false;
+		}
+		{
+			new_data = file->get_buffer(static_cast<int64_t>(file_size));
+			if (new_data.size() != static_cast<int64_t>(file_size)) {
+				last_error = "Could not read the complete disk image.";
+				close_disk_tray();
+				return false;
+			}
+		}
+	}
+	// The image the core is handed has to stay where it is: the previous
+	// generation moves aside, the new one becomes the member, and only then are
+	// the pointers taken, so a core that keeps them reads live memory (a small
+	// string moved into a member would leave the local's buffer behind).
+	// Bounded like the out-of-process side: a core that keeps a pointer from many
+	// disc changes back is beyond the interface's contract, and an unbounded list
+	// would grow on every rejected attempt.
+	while (retired_disk_images.size() + 1 > RETIRED_IMAGES_MAX) {
+		retired_disk_images.erase(retired_disk_images.begin());
+	}
+	retired_disk_images.emplace_back(std::move(disk_image_path), disk_image_data);
+	disk_image_path = std::move(new_path);
+	// Moved, not copied: a shared buffer would make ptr() detach and copy the
+	// whole image (up to the cap) while the tray is open.
+	disk_image_data = std::move(new_data);
+	retro_game_info info = {};
+	info.path = disk_image_path.c_str();
+	info.data = disk_image_data.size() > 0 ? disk_image_data.ptr() : nullptr;
+	info.size = static_cast<size_t>(disk_image_data.size());
+	if (index >= count) {
+		// The drive reported no image before opening (the caller took the disc
+		// out): the new one goes into the first slot, the only one it can take.
+		index = 0;
+	}
+	const bool replaced = disk_control.replace_image_index(index, &info);
+	// Close it even when the core refused the image: a failed swap must not
+	// leave the console with its tray open. A core may refuse to close at once
+	// (it waits for the disc to spin down), which is not the swap failing: the
+	// caller reads the tray through is_disk_ejected().
+	close_disk_tray();
+	if (!replaced) {
+		last_error = "The core rejected the new disc image.";
+		return false;
+	}
+	return true;
+}
+
 void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) {
 	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	if (p_port < 0 || p_port >= static_cast<int>(MAX_PLAYERS) || controller_port_device == nullptr || !core_initialized) {
@@ -1394,7 +1656,9 @@ static const char *environment_command_name(unsigned p_command) {
 		case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return "SET_PIXEL_FORMAT";
 		case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: return "SET_INPUT_DESCRIPTORS";
 		case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: return "SET_KEYBOARD_CALLBACK";
+		case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: return "GET_DISK_CONTROL_INTERFACE_VERSION";
 		case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: return "SET_DISK_CONTROL_INTERFACE";
+		case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: return "SET_DISK_CONTROL_EXT_INTERFACE";
 		case RETRO_ENVIRONMENT_SET_HW_RENDER: return "SET_HW_RENDER";
 		case RETRO_ENVIRONMENT_GET_VARIABLE: return "GET_VARIABLE";
 		case RETRO_ENVIRONMENT_SET_VARIABLES: return "SET_VARIABLES";
@@ -1604,6 +1868,37 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			for (const auto *definition = options->definitions; definition->key; ++definition) {
 				active_session->_store_core_option_v2_definition(definition);
 			}
+			return true;
+		}
+		case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: {
+			if (!p_data) {
+				return false;
+			}
+			// Version 1 means this frontend also takes the extended interface,
+			// which carries image paths and labels; a core that asks prefers it.
+			*static_cast<unsigned *>(p_data) = 1;
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: {
+			if (!p_data) {
+				active_session->disk_control = {};
+				active_session->disk_control_taken = false;
+				return true;
+			}
+			active_session->disk_control = fold_disk_control(*static_cast<const retro_disk_control_callback *>(p_data));
+			active_session->disk_control_taken = true;
+			active_session->disk_control_from_load = active_session->in_load_game_callback;
+			return true;
+		}
+		case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: {
+			if (!p_data) {
+				active_session->disk_control = {};
+				active_session->disk_control_taken = false;
+				return true;
+			}
+			active_session->disk_control = fold_disk_control(*static_cast<const retro_disk_control_ext_callback *>(p_data));
+			active_session->disk_control_taken = true;
+			active_session->disk_control_from_load = active_session->in_load_game_callback;
 			return true;
 		}
 		case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {

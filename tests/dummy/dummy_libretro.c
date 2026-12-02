@@ -30,7 +30,7 @@
 #define AUDIO_FRAMES_PER_RUN 800
 #define SAVE_SIZE 32
 #define BIOS_FILE "sample.bios"
-#define DUMMY_STATE_SIZE 32
+#define DUMMY_STATE_SIZE 48
 
 static retro_environment_t environment;
 static retro_video_refresh_t video_refresh;
@@ -63,9 +63,130 @@ enum {
   GUN_DPAD_RIGHT = 1u << 10,
   GUN_AUX_C = 1u << 11,
 };
+
+/* Whether the core asks for the content path only (the default) or for the
+ * bytes in retro_game_info.data. DUMMY_NEED_FULLPATH=0 flips it, so a suite
+ * covers the in-memory branch both retro_load_game and the disk swap take. */
+static bool need_fullpath_mode = true;
+
 /* The device each port announced through retro_set_controller_port_device: a
  * core polls a device on a port only when the frontend wired it there. */
 static unsigned port_device[4];
+
+/* The disc tray the frontend swaps through the disk-control interface. */
+static char disk_path[4096];
+static bool disk_ejected;
+static unsigned disk_index;
+static unsigned disk_count = 2; /* a two-disc set: the index can move */
+/* bit 0 ejected, 1 saw eject(true), 2 saw a replace, 3 closed after one. */
+static uint32_t disk_flags;
+static uint32_t disk_hash;
+/* Set once so the next ejection is refused, the way a console that will not
+ * open its tray until the disc stops spinning refuses it. */
+static bool refuse_eject_once;
+/* Which disk-control interface retro_init installed: the extended one when
+ * the frontend reported a version that supports it, the classic one
+ * otherwise. A suite reads it back from the state, so a frontend that answers
+ * only one of them cannot pass both cases. */
+static bool disk_ext_installed;
+
+static bool dummy_disk_set_eject_state(bool ejected) {
+  if (ejected && refuse_eject_once) {
+    refuse_eject_once = false;
+    return false;
+  }
+  if (ejected)
+    disk_flags |= 1u << 1;
+  else if (disk_flags & (1u << 2))
+    disk_flags |= 1u << 3;
+  disk_ejected = ejected;
+  if (ejected)
+    disk_flags |= 1u << 0;
+  else
+    disk_flags &= ~(1u << 0);
+  return true;
+}
+
+static bool dummy_disk_get_eject_state(void) {
+  return disk_ejected;
+}
+
+static unsigned dummy_disk_get_image_index(void) {
+  return disk_index;
+}
+
+static bool dummy_disk_set_image_index(unsigned index) {
+  /* Only an open tray takes a disk, and an index at or past the last image is
+     how the interface says "take the disk out": the drive keeps that index,
+     so get_image_index() reports no image, exactly as libretro defines it. */
+  if (!disk_ejected)
+    return false;
+  disk_index = index;
+  return true;
+}
+
+static unsigned dummy_disk_get_num_images(void) {
+  return disk_count;
+}
+
+static bool dummy_disk_replace_image_index(unsigned index,
+                                           const struct retro_game_info *info) {
+  /* "Virtual disk tray must be ejected when calling this": a frontend that
+     replaces an image with the tray closed gets a refusal, like a real core. */
+  if (!disk_ejected || index >= disk_count)
+    return false;
+  if (!info || !info->path)
+    return false;
+  /* A core that declares no need_fullpath receives the content in memory,
+     exactly as it does for retro_load_game: a swap that sends only the path is
+     refused here. */
+  if (!need_fullpath_mode && (!info->data || info->size == 0))
+    return false;
+  disk_flags |= 1u << 2;
+  if (snprintf(disk_path, sizeof(disk_path), "%s", info->path) >= (int)sizeof(disk_path))
+    return false;
+  uint32_t hash = 2166136261u;
+  for (const char *c = disk_path; *c; ++c) {
+    hash ^= (uint8_t)*c;
+    hash *= 16777619u;
+  }
+  disk_hash = hash;
+  disk_index = index;
+  return true;
+}
+
+static bool dummy_disk_add_image_index(void) {
+  if (disk_count >= 8)
+    return false;
+  disk_count++;
+  return true;
+}
+
+static struct retro_disk_control_callback dummy_disk_control = {
+  dummy_disk_set_eject_state,
+  dummy_disk_get_eject_state,
+  dummy_disk_get_image_index,
+  dummy_disk_set_image_index,
+  dummy_disk_get_num_images,
+  dummy_disk_replace_image_index,
+  dummy_disk_add_image_index,
+};
+/* The same tray through the extended interface, which adds image paths and
+ * labels. A core that asks the frontend for its disk-control version picks
+ * this one when the answer is at least 1; DUMMY_DISK_INTERFACE=plain keeps
+ * the older interface so a suite covers both branches. */
+static struct retro_disk_control_ext_callback dummy_disk_control_ext = {
+  dummy_disk_set_eject_state,
+  dummy_disk_get_eject_state,
+  dummy_disk_get_image_index,
+  dummy_disk_set_image_index,
+  dummy_disk_get_num_images,
+  dummy_disk_replace_image_index,
+  dummy_disk_add_image_index,
+  NULL,
+  NULL,
+  NULL,
+};
 
 static bool can_dupe;
 static struct retro_log_callback log_cb;
@@ -129,6 +250,37 @@ void retro_init(void) {
     { NULL, 0 },
   };
   environment(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)dummy_ports);
+  /* A disc tray both frontends can open, swap and close. A core asks the
+     frontend how new its disk-control interface is and installs the extended
+     one when the answer allows it; DUMMY_DISK_INTERFACE=plain pins the older
+     interface so a suite covers both branches, which the frontends must
+     answer identically. */
+  disk_ejected = false;
+  disk_flags = 0;
+  disk_hash = 0;
+  disk_count = 2;
+  disk_index = 0;
+  const char *disk_interface = getenv("DUMMY_DISK_INTERFACE");
+  const bool no_disk = disk_interface && 0 == strcmp(disk_interface, "none");
+  const bool force_plain = disk_interface && 0 == strcmp(disk_interface, "plain");
+  /* "refuse-eject" installs the interface like the default mode and refuses the
+     first ejection, so a suite reaches the frontend's failure path. */
+  refuse_eject_once = disk_interface && 0 == strcmp(disk_interface, "refuse-eject");
+  disk_ext_installed = false;
+  if (!no_disk) {
+    unsigned disk_version = 0;
+    /* A core asks how new the frontend's interface is and falls back to the
+       classic one when the extended install is refused, like a real core. */
+    if (!force_plain && environment(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &disk_version) &&
+        disk_version >= 1 &&
+        environment(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE,
+                    (void *)&dummy_disk_control_ext)) {
+      disk_ext_installed = true;
+    } else {
+      environment(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE,
+                  (void *)&dummy_disk_control);
+    }
+  }
   /* The option definitions the tests read back: a numeric value with a
      human label, which is what a v2 core publishes. */
   unsigned options_version = 0;
@@ -161,7 +313,9 @@ void retro_deinit(void) {
 void retro_get_system_info(struct retro_system_info *info) {
   info->library_name = "Dummy";
   info->library_version = "1";
-  info->need_fullpath = 1;
+  const char *fullpath_env = getenv("DUMMY_NEED_FULLPATH");
+  need_fullpath_mode = !(fullpath_env && 0 == strcmp(fullpath_env, "0"));
+  info->need_fullpath = need_fullpath_mode ? 1 : 0;
   info->valid_extensions = "dmy";
 }
 
@@ -424,7 +578,14 @@ bool retro_serialize(void *data, size_t size) {
   memcpy(state + 21, &lightgun_x, 2);
   memcpy(state + 23, &lightgun_y, 2);
   memcpy(state + 25, &lightgun_flags, 4);
-  memset(state + 29, 0, DUMMY_STATE_SIZE - 29);
+  uint32_t reported_flags = (disk_flags & ~1u) | (disk_ejected ? 1u : 0u);
+  memcpy(state + 29, &reported_flags, 4);
+  memcpy(state + 33, &disk_hash, 4);
+  memcpy(state + 37, &disk_count, 4);
+  state[41] = disk_ext_installed ? 1 : 0;
+  memcpy(state + 42, &disk_index, 4);
+  state[46] = disk_ejected ? 1 : 0;
+  memset(state + 47, 0, DUMMY_STATE_SIZE - 47);
   return true;
 }
 
@@ -440,6 +601,13 @@ bool retro_unserialize(const void *data, size_t size) {
   memcpy(&lightgun_x, state + 21, 2);
   memcpy(&lightgun_y, state + 23, 2);
   memcpy(&lightgun_flags, state + 25, 4);
+  memcpy(&disk_hash, state + 33, 4);
+  memcpy(&disk_count, state + 37, 4);
+  memcpy(&disk_index, state + 42, 4);
+  disk_ejected = state[46] != 0;
+  /* Byte 41 and the disk flags are what this core saw of the frontend, not
+     emulation state: a restore must not rewrite them, or the suite could no
+     longer tell which interface was offered and in which order. */
   return true;
 }
 unsigned retro_api_version(void) {

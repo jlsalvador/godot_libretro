@@ -38,6 +38,7 @@
 #include <libretro_vulkan.h>
 
 #include "../src/core_host_protocol.h"
+#include "../src/frontend_limits.h"
 #include "../src/vulkan_context.h"
 
 using namespace godot_libretro_host;
@@ -45,6 +46,10 @@ using namespace godot_libretro_host;
 namespace {
 
 constexpr size_t AUDIO_RING_MAX_SAMPLES = 96000;
+
+// Largest content handed to a core in memory. Past it the core still gets the
+// path, so a huge ROM or disc image does not turn into an allocation spike.
+constexpr size_t MAX_CONTENT_SIZE = static_cast<size_t>(godot_libretro_host::MAX_CONTENT_BYTES);
 
 struct Host;
 
@@ -177,6 +182,51 @@ struct Host {
 	float sensor_accel[4][3] = {};
 	float sensor_gyro[4][3] = {};
 	unsigned traced_sensor_frames = 0;
+
+	// The disk-control interface the core installed, if any. The extended one
+	// only adds optional entries to the classic set, so both land in one set of
+	// pointers and the tray code never branches on which one arrived. Its
+	// callbacks can only run on the emulation thread, with the core commands.
+	struct DiskControl {
+		retro_set_eject_state_t set_eject_state = nullptr;
+		retro_get_eject_state_t get_eject_state = nullptr;
+		retro_get_image_index_t get_image_index = nullptr;
+		retro_set_image_index_t set_image_index = nullptr;
+		retro_get_num_images_t get_num_images = nullptr;
+		retro_replace_image_index_t replace_image_index = nullptr;
+	};
+	// Both libretro interfaces carry the same tray entries, so both fold into the
+	// same set of pointers; the extended one only adds entries this frontend does
+	// not offer (initial image, image path, image label) and they are dropped.
+	static DiskControl fold_disk_control(const retro_disk_control_callback &p_callback) {
+		DiskControl control;
+		control.set_eject_state = p_callback.set_eject_state;
+		control.get_eject_state = p_callback.get_eject_state;
+		control.get_image_index = p_callback.get_image_index;
+		control.set_image_index = p_callback.set_image_index;
+		control.get_num_images = p_callback.get_num_images;
+		control.replace_image_index = p_callback.replace_image_index;
+		return control;
+	}
+	static DiskControl fold_disk_control(const retro_disk_control_ext_callback &p_callback) {
+		DiskControl control;
+		control.set_eject_state = p_callback.set_eject_state;
+		control.get_eject_state = p_callback.get_eject_state;
+		control.get_image_index = p_callback.get_image_index;
+		control.set_image_index = p_callback.set_image_index;
+		control.get_num_images = p_callback.get_num_images;
+		control.replace_image_index = p_callback.replace_image_index;
+		return control;
+	}
+	DiskControl disk_control;
+	bool disk_control_taken = false;
+	// The path and the bytes of the disc image the core was last handed: the
+	// interface borrows them for the call, and a core may hold on to either.
+	std::string disk_image_path;
+	std::vector<uint8_t> disk_image_content;
+	// Every image handed over before it, kept alive until the core closes: a core
+	// may still hold a pointer it was given.
+	std::vector<std::pair<std::string, std::vector<uint8_t>>> retired_disk_images;
 
 	std::mutex options_mutex;
 	std::map<std::string, std::string> option_defaults;
@@ -490,6 +540,36 @@ struct Host {
 						devices.push_back({ type.id, type.desc });
 					}
 				}
+				return true;
+			}
+			case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: {
+				if (!data) {
+					return false;
+				}
+				// Version 1 means this frontend also takes the extended
+				// interface, which carries image paths and labels; a core that
+				// asks prefers it.
+				*static_cast<unsigned *>(data) = 1;
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: {
+				if (!data) {
+					disk_control = {};
+					disk_control_taken = false;
+					return true;
+				}
+				disk_control = fold_disk_control(*static_cast<const retro_disk_control_callback *>(data));
+				disk_control_taken = true;
+				return true;
+			}
+			case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: {
+				if (!data) {
+					disk_control = {};
+					disk_control_taken = false;
+					return true;
+				}
+				disk_control = fold_disk_control(*static_cast<const retro_disk_control_ext_callback *>(data));
+				disk_control_taken = true;
 				return true;
 			}
 			case RETRO_ENVIRONMENT_SET_VARIABLES: {
@@ -812,6 +892,142 @@ struct Host {
 		return true;
 	}
 
+	// ---- disk control --------------------------------------------------
+
+	bool set_disk_ejected(bool ejected) {
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.set_eject_state) {
+			return false;
+		}
+		return disk_control.set_eject_state(ejected);
+	}
+
+	bool is_disk_ejected() const {
+		// The registration outlives a game, but its callbacks only run while one
+		// is loaded: a core that installs the interface per game frees its own
+		// state on unload, and calling it between games would reach freed memory.
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.get_eject_state) {
+			return false;
+		}
+		return disk_control.get_eject_state();
+	}
+
+	int get_disk_index() const {
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.get_image_index) {
+			return -1;
+		}
+		return static_cast<int>(disk_control.get_image_index());
+	}
+
+	int get_disk_count() const {
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.get_num_images) {
+			return 0;
+		}
+		return static_cast<int>(disk_control.get_num_images());
+	}
+
+	void close_disk_tray() {
+		// Closing after a failed swap must not replace the reason it failed.
+		if (disk_control.set_eject_state) {
+			disk_control.set_eject_state(false);
+		}
+	}
+
+	bool set_disk_index(int index) {
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.set_image_index || index < 0) {
+			return false;
+		}
+		return disk_control.set_image_index(static_cast<unsigned>(index));
+	}
+
+	bool replace_disk(const std::string &path, std::string &error) {
+		if (!disk_control_taken || !game_loaded.load() || !disk_control.replace_image_index) {
+			return false;
+		}
+		if (path.empty()) {
+			error = "Name the disc image to insert.";
+			return false;
+		}
+		// The slot and the count are read before the tray opens: an open tray may
+		// report "no image", which would send the new disc to the first slot.
+		unsigned index = disk_control.get_image_index ? disk_control.get_image_index() : 0;
+		const unsigned count = disk_control.get_num_images ? disk_control.get_num_images() : 0;
+		// The physical sequence of a disc change starts by opening the tray, and
+		// the interface replaces an image only in an open one: a refused ejection
+		// stops the swap instead of touching the core anyway.
+		if (!set_disk_ejected(true)) {
+			error = "The core refused the tray change.";
+			return false;
+		}
+		std::string new_path = path;
+		std::vector<uint8_t> new_content;
+		// The interface takes the same game info retro_load_game does, so a core
+		// that reads its content from memory gets the bytes, not just a path.
+		// Past the cap the image is offered by path only, the same call the
+		// in-process frontend makes.
+		if (!need_fullpath) {
+			std::error_code size_error;
+			const auto file_size = std::filesystem::file_size(path, size_error);
+			if (size_error) {
+				error = "Could not read the disc image.";
+				close_disk_tray();
+				return false;
+			}
+			if (file_size == 0) {
+				error = "The disc image is empty.";
+				close_disk_tray();
+				return false;
+			}
+			if (file_size > MAX_CONTENT_SIZE) {
+				// The core reads its content from memory, so a path alone is not a
+				// disc: refuse it with the same words the load path uses.
+				error = "Content is too large for the in-memory path.";
+				close_disk_tray();
+				return false;
+			}
+			{
+				std::string read_error;
+				if (!read_content(path, new_content, read_error)) {
+					error = read_error;
+					close_disk_tray();
+					return false;
+				}
+			}
+		}
+		// The image the core is handed has to stay where it is: the previous
+		// generation moves aside, the new one becomes the member, and only then are
+		// the pointers taken (a small string moved into a member would leave the
+		// local's buffer behind).
+		retired_disk_images.emplace_back(std::move(disk_image_path), std::move(disk_image_content));
+		// Bounded: a core that keeps a pointer from many disc changes back is
+		// beyond the interface's contract, and an unbounded list would grow on
+		// every rejected attempt.
+		constexpr size_t RETIRED_IMAGES_MAX = 4;
+		while (retired_disk_images.size() + 1 > RETIRED_IMAGES_MAX) {
+			retired_disk_images.erase(retired_disk_images.begin());
+		}
+		disk_image_path = std::move(new_path);
+		disk_image_content = std::move(new_content);
+		retro_game_info info = {};
+		info.path = disk_image_path.c_str();
+		info.data = disk_image_content.empty() ? nullptr : disk_image_content.data();
+		info.size = disk_image_content.size();
+		if (index >= count) {
+			// The drive reported no image before opening (the caller took the disc
+			// out): the new one goes into the first slot, the only one it can take.
+			index = 0;
+		}
+		const bool replaced = disk_control.replace_image_index(index, &info);
+		// Close it even when the core refused the image: a failed swap must not
+		// leave the console with its tray open. A core may refuse to close at
+		// once (it waits for the disc to spin down), which is not the swap
+		// failing: the caller reads the tray through is_disk_ejected().
+		close_disk_tray();
+		if (!replaced) {
+			return false;
+		}
+		return true;
+	}
+
 	// ---- socket --------------------------------------------------------
 
 	static bool write_all(int fd, const void *data, size_t size) {
@@ -888,6 +1104,11 @@ struct Host {
 			deinit_core();
 		}
 		core_initialized = false;
+		disk_control = {};
+		disk_control_taken = false;
+		disk_image_path.clear();
+		disk_image_content.clear();
+		retired_disk_images.clear();
 		// Every device's last state belongs to the core that read it: a new
 		// core must not inherit the previous game's aim, buttons or motion.
 		{
@@ -988,32 +1209,42 @@ struct Host {
 		return true;
 	}
 
+	// The content a core that does not declare need_fullpath reads from memory.
+	// Both retro_load_game and replace_image_index take it this way, so both
+	// paths fill retro_game_info with the same reader.
+	static bool read_content(const std::string &path, std::vector<uint8_t> &content, std::string &error) {
+		FILE *file = fopen(path.c_str(), "rb");
+		if (!file) {
+			error = "Could not open the content file.";
+			return false;
+		}
+		fseek(file, 0, SEEK_END);
+		const long size = ftell(file);
+		fseek(file, 0, SEEK_SET);
+		if (size < 0 || static_cast<size_t>(size) > MAX_CONTENT_SIZE) {
+			fclose(file);
+			error = "Content is too large for the in-memory path.";
+			return false;
+		}
+		content.resize(static_cast<size_t>(size));
+		if (size > 0 && fread(content.data(), 1, content.size(), file) != content.size()) {
+			fclose(file);
+			error = "Could not read the complete content file.";
+			return false;
+		}
+		fclose(file);
+		return true;
+	}
+
 	bool start_game(const std::string &path, std::string &error, CoreInfo &out) {
 		retro_game_info game = {};
 		game.path = path.c_str();
 		std::vector<uint8_t> content;
 		if (!need_fullpath) {
-			FILE *file = fopen(path.c_str(), "rb");
-			if (!file) {
-				error = "could not open the content file";
+			if (!read_content(path, content, error)) {
 				return false;
 			}
-			fseek(file, 0, SEEK_END);
-			const long size = ftell(file);
-			fseek(file, 0, SEEK_SET);
-			if (size < 0 || size > 64 * 1024 * 1024) {
-				fclose(file);
-				error = "content is too large for the in-memory path";
-				return false;
-			}
-			content.resize(static_cast<size_t>(size));
-			if (size > 0 && fread(content.data(), 1, content.size(), file) != content.size()) {
-				fclose(file);
-				error = "could not read the complete content file";
-				return false;
-			}
-			fclose(file);
-			game.data = content.data();
+			game.data = content.empty() ? nullptr : content.data();
 			game.size = content.size();
 		}
 		if (!load_game(&game)) {
@@ -1309,6 +1540,10 @@ struct Host {
 			case CMD_SAVE_STATE:
 			case CMD_RESTORE_STATE:
 			case CMD_SET_PORT_DEVICE:
+			case CMD_SET_DISK_EJECTED:
+			case CMD_REPLACE_DISK:
+			case CMD_SET_DISK_INDEX:
+			case CMD_GET_DISK_INFO:
 			case CMD_STOP:
 			case CMD_QUIT:
 				return enqueue_core_command(message.command, payload);
@@ -1330,6 +1565,10 @@ struct Host {
 		const auto result = future.get();
 		reply(p_command, result.first, result.second.data(), static_cast<uint32_t>(result.second.size()));
 		return p_command != CMD_STOP && p_command != CMD_QUIT;
+	}
+
+	static std::pair<int32_t, std::vector<uint8_t>> command_error(const std::string &p_message) {
+		return { STATUS_ERROR, std::vector<uint8_t>(p_message.begin(), p_message.end()) };
 	}
 
 	std::pair<int32_t, std::vector<uint8_t>> execute_core_command(uint32_t p_command, const std::vector<uint8_t> &p_payload) {
@@ -1403,6 +1642,68 @@ struct Host {
 						port_wiring[request.port] = request.device;
 					}
 					set_controller_port_device(request.port, request.device);
+					return { STATUS_OK, {} };
+				}
+			case CMD_SET_DISK_EJECTED:
+				{
+					if (!game_loaded.load()) {
+						return command_error("No game is loaded.");
+					}
+					if (p_payload.size() != sizeof(DiskEject)) {
+						return command_error("Malformed disc eject request.");
+					}
+					DiskEject request = {};
+					memcpy(&request, p_payload.data(), sizeof(request));
+					if (!disk_control_taken || !disk_control.set_eject_state) {
+						return command_error("This core has no disc tray.");
+					}
+					if (!set_disk_ejected(request.ejected != 0)) {
+						return command_error("The core refused the tray change.");
+					}
+					return { STATUS_OK, {} };
+				}
+			case CMD_SET_DISK_INDEX:
+				{
+					if (!game_loaded.load()) {
+						return command_error("No game is loaded.");
+					}
+					if (p_payload.size() != sizeof(DiskIndex)) {
+						return command_error("Malformed disc index request.");
+					}
+					DiskIndex request = {};
+					memcpy(&request, p_payload.data(), sizeof(request));
+					if (!disk_control_taken || !disk_control.set_image_index) {
+						return command_error("This core has no disc tray.");
+					}
+					if (!set_disk_index(static_cast<int>(request.index))) {
+						return command_error("The core refused the disc index.");
+					}
+					return { STATUS_OK, {} };
+				}
+			case CMD_GET_DISK_INFO:
+				{
+					if (!disk_control_taken) {
+						return command_error("This core has no disc tray.");
+					}
+					// Registered but without a game: the tray is known and reads as
+					// empty, the same answer the in-process session gives.
+					DiskInfo info = {};
+					info.ejected = is_disk_ejected() ? 1u : 0u;
+					info.index = get_disk_index();
+					info.count = static_cast<uint32_t>(get_disk_count());
+					return { STATUS_OK, std::vector<uint8_t>(reinterpret_cast<uint8_t *>(&info), reinterpret_cast<uint8_t *>(&info) + sizeof(info)) };
+				}
+			case CMD_REPLACE_DISK:
+				{
+					if (!game_loaded.load()) {
+						return command_error("No game is loaded.");
+					}
+					const std::string path(p_payload.begin(), p_payload.end());
+					std::string error;
+					if (!replace_disk(path, error)) {
+						return command_error(!error.empty() ? error
+								: (disk_control_taken ? "The core rejected the new disc image." : "This core has no disc tray."));
+					}
 					return { STATUS_OK, {} };
 				}
 			case CMD_STOP:

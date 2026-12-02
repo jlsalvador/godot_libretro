@@ -3,7 +3,10 @@
 GDExtension host for running Libretro cores inside Godot. `LibretroSession`
 dlopens a core, loads a game, runs frames, and hands back video frames, audio
 chunks, save RAM, core options and, for hardware-rendering cores, frames
-presented through a frontend-owned Vulkan device.
+presented through a frontend-owned Vulkan device. The caller drives the
+devices a game needs: the pads, the analog sticks, the motion sensors, the
+pointer and the light gun, and, for cores that install libretro's disk-control
+interface, the emulated disc tray (open it, insert another disc, close it).
 
 The release artifact is a single zip for Linux:
 
@@ -33,9 +36,10 @@ licenses stay inside their own binaries.
   `make clean` leaves this cache alone.
 - `third_party/`: pinned submodules (godot-cpp, libretro-common).
 - `tests/`: the C callback probe (`make test-probe`), the minimal dummy core
-  under `tests/dummy/` that stands in for a real core, and a minimal Godot
-  project under `tests/godot/` that loads the dummy through the extension
-  (`make test-godot`).
+  under `tests/dummy/` that stands in for a real core, a core host that speaks
+  another protocol version under `tests/fake_host.cpp` so the handshake
+  refusal is covered, and a minimal Godot project under `tests/godot/` that
+  loads the dummy through the extension (`make test-godot`).
 
 ## Building
 

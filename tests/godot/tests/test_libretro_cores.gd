@@ -4,6 +4,8 @@ extends SceneTree
 # before a core polls the gun on it.
 const RETRO_DEVICE_LIGHTGUN := 4
 
+const DummyHelpers := preload("res://tests/dummy_helpers.gd")
+
 
 # Drives the test dummy (tests/dummy/dummy_libretro.c) through the
 # extension: the same session paths a real core exercises, minus real
@@ -20,6 +22,15 @@ func _run_test() -> void:
 	var arch := Engine.get_architecture_name()
 	var core_path := "res://build/libretro/%s/dummy_libretro.so" % arch
 	var rom_path := "res://roms/sample.dmy"
+	# The next disc is a real file under res://: the core gets its content in
+	# memory and the frontend resolves the path, so a made-up path would fail.
+	var disc_path := "res://build/discs/disc-two.bin"
+	var disc_error := DummyHelpers.write_disc_image(disc_path)
+	if not disc_error.is_empty():
+		push_error("dummy: " + disc_error)
+		quit(1)
+		return
+	var disc_filesystem_path := ProjectSettings.globalize_path(disc_path)
 
 	var session := LibretroSession.new()
 	session.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
@@ -231,6 +242,205 @@ func _run_test() -> void:
 		if offscreen_flags != expected_offscreen_flags or offscreen_x != -32768 or offscreen_y != -32768:
 			failures.append("dummy lightgun: expected flags=%d and -0x8000 aim for an offscreen shot, got flags=%d x=%d y=%d" % [
 				expected_offscreen_flags, offscreen_flags, offscreen_x, offscreen_y])
+
+	# The core's disc tray: this dummy is a two-disc set that installs the
+	# extended interface, since the frontend answers the version query.
+	var env_lines: PackedStringArray = session.get_environment_trace_lines()
+	if _line_index(env_lines, "SET_DISK_CONTROL_EXT_INTERFACE") < 0:
+		failures.append("dummy disk: the frontend should let the core install the extended interface")
+	if not session.has_disk_control():
+		failures.append("dummy disk: the session should report the core's disk control")
+	if session.get_disk_count() != 2:
+		failures.append("dummy disk: expected a two-disc set, got %d" % session.get_disk_count())
+	if session.get_disk_index() != 0 or session.is_disk_ejected():
+		failures.append("dummy disk: expected a closed tray holding disc 0, got index=%d ejected=%s" % [
+			session.get_disk_index(), session.is_disk_ejected()])
+	# The tray in one call, the shape the client also answers with.
+	var session_tray: Dictionary = session.get_disk_info()
+	if int(session_tray.get("count", 0)) != 2 or int(session_tray.get("index", -1)) != 0 \
+			or bool(session_tray.get("ejected", true)):
+		failures.append("dummy disk: get_disk_info should report the tray, got %s" % str(session_tray))
+	# The interface only inserts into an open tray, so a closed one is refused.
+	if session.set_disk_index(1):
+		failures.append("dummy disk: the core must refuse an index while the tray is closed")
+	# The physical sequence moves the slot itself, not just the image behind it.
+	if not session.set_disk_ejected(true):
+		failures.append("dummy disk: the core should open its tray")
+	elif not session.set_disk_index(1):
+		failures.append("dummy disk: the core should accept disc 1 while open")
+	elif session.get_disk_index() != 1:
+		failures.append("dummy disk: expected disc 1 while open, got %d" % session.get_disk_index())
+	# An index at or past the image count is how the interface removes the
+	# disk: the drive reports no current image until one is put back.
+	elif not session.set_disk_index(session.get_disk_count()):
+		failures.append("dummy disk: the core should accept an empty tray index")
+	elif session.get_disk_index() < session.get_disk_count():
+		failures.append("dummy disk: an empty tray should report no image, got %d of %d" % [
+			session.get_disk_index(), session.get_disk_count()])
+	elif not session.set_disk_index(1):
+		failures.append("dummy disk: the core should put disc 1 back into the open tray")
+	elif not session.set_disk_ejected(false):
+		failures.append("dummy disk: the core should close its tray")
+	elif session.is_disk_ejected() or session.get_disk_index() != 1:
+		failures.append("dummy disk: expected disc 1 with the tray closed, got index=%d ejected=%s" % [
+			session.get_disk_index(), session.is_disk_ejected()])
+	# replace_disk() does the whole sequence on the current image: it opens the
+	# tray, replaces the image and closes it again.
+	if not session.replace_disk(disc_path):
+		failures.append("dummy disk: the core should accept a new image")
+	elif session.is_disk_ejected():
+		failures.append("dummy disk: replace_disk should leave the tray closed")
+	if session.replace_disk(""):
+		failures.append("dummy disk: an empty path must be refused")
+	var disk_state := session.create_save_state()
+	if disk_state.size() < 48:
+		failures.append("dummy disk: the state is too short (%d bytes)" % disk_state.size())
+	else:
+		var disk_flags := disk_state.decode_u32(29)
+		var disk_hash := disk_state.decode_u32(33)
+		var disk_index := disk_state.decode_u32(42)
+		# Saw eject(true) and a replace, and closed after it: the tray is shut.
+		var expected_disk_flags := (1 << 1) | (1 << 2) | (1 << 3)
+		if disk_flags != expected_disk_flags or disk_hash == 0:
+			failures.append("dummy disk: expected flags=%d and a path hash, got flags=%d hash=%d" % [
+				expected_disk_flags, disk_flags, disk_hash])
+		if disk_hash != DummyHelpers.fnv1a(disc_filesystem_path):
+			failures.append("dummy disk: the core read a different path than the one given")
+		if disk_index != 1 or disk_state[46] != 0:
+			failures.append("dummy disk: expected disc 1 with the tray shut, got index=%d ejected=%d" % [
+				disk_index, disk_state[46]])
+		if disk_state[41] != 1:
+			failures.append("dummy disk: the core should have installed the extended interface")
+
+	# A swap from an empty tray still inserts the image: the frontend replaces
+	# the first slot instead of the index the core reports as "no image".
+	if not session.set_disk_ejected(true) or not session.set_disk_index(session.get_disk_count()):
+		failures.append("dummy disk: the core should report an empty tray")
+	elif not session.replace_disk(disc_path):
+		failures.append("dummy disk: a swap from an empty tray should insert the image")
+	elif session.get_disk_index() >= session.get_disk_count():
+		failures.append("dummy disk: an inserted image should hold a valid slot, got %d of %d" % [
+			session.get_disk_index(), session.get_disk_count()])
+
+	# A core pinned to the older interface finds the same tray: the frontend
+	# answers both, so both branches are covered.
+	OS.set_environment("DUMMY_DISK_INTERFACE", "plain")
+	var plain_session := LibretroSession.new()
+	plain_session.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	plain_session.set_environment_trace(true)
+	if not plain_session.load_core(ProjectSettings.globalize_path(core_path)):
+		failures.append("dummy disk plain: failed to load: %s" % plain_session.get_last_error())
+	elif not plain_session.load_game(ProjectSettings.globalize_path(rom_path)):
+		failures.append("dummy disk plain: failed to load the ROM: %s" % plain_session.get_last_error())
+	else:
+		var plain_lines: PackedStringArray = plain_session.get_environment_trace_lines()
+		if _line_index(plain_lines, "SET_DISK_CONTROL_INTERFACE") < 0:
+			failures.append("dummy disk plain: the core never installed the classic interface")
+		if _line_index(plain_lines, "SET_DISK_CONTROL_EXT_INTERFACE") >= 0:
+			failures.append("dummy disk plain: the core installed the extended interface anyway")
+		if not plain_session.replace_disk(disc_path):
+			failures.append("dummy disk plain: the frontend should swap the disc image")
+		else:
+			var plain_state := plain_session.create_save_state()
+			if plain_state.size() < 48:
+				failures.append("dummy disk plain: the state is too short (%d bytes)" % plain_state.size())
+			elif plain_state.decode_u32(33) != DummyHelpers.fnv1a(disc_filesystem_path):
+				failures.append("dummy disk plain: the core read a different path than the one given")
+			elif plain_state[41] != 0:
+				failures.append("dummy disk plain: the core installed the extended interface anyway")
+	plain_session.stop()
+	OS.unset_environment("DUMMY_DISK_INTERFACE")
+
+	# A tray asked for before a game is loaded has nothing to open.
+	var unloaded := LibretroSession.new()
+	unloaded.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	if not unloaded.load_core(ProjectSettings.globalize_path(core_path)):
+		failures.append("dummy disk: the tray-less session should still load: %s" % unloaded.get_last_error())
+	else:
+		if unloaded.set_disk_ejected(true) or unloaded.replace_disk(disc_path):
+			failures.append("dummy disk: a tray command before load_game must fail")
+		if not unloaded.has_disk_control():
+			failures.append("dummy disk: the core installs its interface in retro_init, before load_game")
+		# Reporting the interface and calling it are different things: it is
+		# registered, so the tray is known, but its callbacks only run with a game
+		# loaded and the tray reads as empty until then.
+		var unloaded_tray: Dictionary = unloaded.get_disk_info()
+		if unloaded_tray.is_empty() or int(unloaded_tray.get("count", 0)) != 0 \
+				or int(unloaded_tray.get("index", 0)) != -1:
+			failures.append("dummy disk: the tray should read as empty before load_game, got %s" % str(unloaded_tray))
+	unloaded.stop()
+
+	# A tray the core refuses to open stops the swap instead of touching the
+	# core: the dummy refuses the first ejection in this mode.
+	OS.set_environment("DUMMY_DISK_INTERFACE", "refuse-eject")
+	var refused := LibretroSession.new()
+	refused.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	if not refused.load_core(ProjectSettings.globalize_path(core_path)):
+		failures.append("dummy disk refused: failed to load: %s" % refused.get_last_error())
+	elif not refused.load_game(ProjectSettings.globalize_path(rom_path)):
+		failures.append("dummy disk refused: failed to load the ROM: %s" % refused.get_last_error())
+	else:
+		if refused.replace_disk(disc_path):
+			failures.append("dummy disk refused: a refused ejection must fail the swap")
+		elif refused.get_last_error().is_empty():
+			failures.append("dummy disk refused: the refusal should explain itself")
+		if refused.is_disk_ejected():
+			failures.append("dummy disk refused: the tray should have stayed closed")
+		if not refused.set_disk_ejected(true):
+			failures.append("dummy disk refused: only the first ejection is refused")
+		refused.set_disk_ejected(false)
+	refused.stop()
+	OS.unset_environment("DUMMY_DISK_INTERFACE")
+
+	# A core that asks for the content in memory (no need_fullpath) receives it
+	# on a disc swap too, since the interface takes the same game info as
+	# retro_load_game.
+	OS.set_environment("DUMMY_NEED_FULLPATH", "0")
+	var memory_core := LibretroSession.new()
+	memory_core.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	if not memory_core.load_core(ProjectSettings.globalize_path(core_path)):
+		failures.append("dummy disk in memory: failed to load: %s" % memory_core.get_last_error())
+	elif not memory_core.load_game(ProjectSettings.globalize_path(rom_path)):
+		failures.append("dummy disk in memory: failed to load the ROM: %s" % memory_core.get_last_error())
+	else:
+		# An empty file is not a disc image: this core has its content read by the
+		# frontend, so the swap is refused here and the reason is reported.
+		var empty_disc := "res://build/discs/empty.bin"
+		var empty_error := DummyHelpers.write_disc_image(empty_disc, "")
+		if not empty_error.is_empty():
+			failures.append("dummy disk in memory: " + empty_error)
+		elif memory_core.replace_disk(empty_disc):
+			failures.append("dummy disk in memory: an empty image must be refused")
+		elif not memory_core.get_last_error().contains("empty"):
+			failures.append("dummy disk in memory: the refusal should name the empty image, got: %s" % memory_core.get_last_error())
+		elif bool(memory_core.get_disk_info().get("ejected", true)):
+			failures.append("dummy disk in memory: a refused image must leave the tray closed")
+		elif not memory_core.replace_disk(disc_path):
+			failures.append("dummy disk in memory: the swap should carry the image content")
+		else:
+			var memory_state := memory_core.create_save_state()
+			if memory_state.size() < 48 or memory_state.decode_u32(33) != DummyHelpers.fnv1a(disc_filesystem_path):
+				failures.append("dummy disk in memory: the core read a different image than the one given")
+	memory_core.stop()
+	OS.unset_environment("DUMMY_NEED_FULLPATH")
+
+	# A core that installs no disk-control interface reports no tray at all,
+	# and every tray command is refused instead of pretending to work.
+	OS.set_environment("DUMMY_DISK_INTERFACE", "none")
+	var trayless := LibretroSession.new()
+	trayless.set_save_directory(ProjectSettings.globalize_path("res://build/dummy_saves"))
+	if not trayless.load_core(ProjectSettings.globalize_path(core_path)):
+		failures.append("dummy disk none: failed to load: %s" % trayless.get_last_error())
+	elif not trayless.load_game(ProjectSettings.globalize_path(rom_path)):
+		failures.append("dummy disk none: failed to load the ROM: %s" % trayless.get_last_error())
+	else:
+		if trayless.has_disk_control() or trayless.get_disk_count() != 0 or trayless.get_disk_index() != -1:
+			failures.append("dummy disk none: a core without disk control must report no tray")
+		if trayless.set_disk_ejected(true) or trayless.set_disk_index(0) \
+				or trayless.replace_disk(disc_path):
+			failures.append("dummy disk none: every tray command must fail without disk control")
+	trayless.stop()
+	OS.unset_environment("DUMMY_DISK_INTERFACE")
 
 	# Save states: the dummy's state is its counters and its first video
 	# byte carries them, so a restored state must reproduce the frame

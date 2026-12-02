@@ -84,6 +84,31 @@ public:
 	// Buttons are named, not counted: "offscreen", "trigger", "reload", "aux_a",
 	// "aux_b", "aux_c", "start", "select" and the four "dpad_" keys.
 	void set_lightgun(int p_port, const Vector2 &p_position, const Dictionary &p_buttons);
+	// The core's emulated disc tray, when it installed the disk-control
+	// interface, with the same surface the session offers. The physical
+	// sequence is the caller's; replace_disk() opens the tray, replaces the
+	// image of the current slot and closes it again, so it does not change
+	// which disc the core has inserted.
+	// The getters answer from the last answer the host gave, so a HUD that also
+	// calls get_disk_info() pays one round trip per frame; with the cache cold
+	// they ask the host themselves, once. A tray the core moves by itself shows
+	// up on the next get_disk_info().
+	bool has_disk_control();
+	bool set_disk_ejected(bool p_ejected);
+	bool is_disk_ejected();
+	int get_disk_index();
+	int get_disk_count();
+	bool set_disk_index(int p_index);
+	// "count", "index" and "ejected", or an empty dictionary when the core has
+	// no disk-control interface. A tray with no images reports count 0, and its
+	// index is the count or more: only a core that reports no index gives -1.
+	// A transport failure also answers empty, with the last good answer still
+	// cached; get_last_error() tells which of the two happened.
+	Dictionary get_disk_info();
+	// The host opens the image itself, so a disc that only exists inside an
+	// exported game's pack has to be written out first: the in-process session
+	// reads it from the pack, the out-of-process one cannot.
+	bool replace_disk(const String &p_path);
 	bool set_controller_port_device(int p_port, unsigned p_device);
 
 	PackedByteArray create_save_state();
@@ -106,7 +131,18 @@ protected:
 private:
 	bool spawn_host();
 	bool send_message(uint32_t p_command, const void *p_data, uint32_t p_size);
-	bool request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status, std::vector<uint8_t> &r_body);
+	// The timeout is per command and optional: a caller that needs a shorter
+	// wait than the command's own (stopping a hung core) passes one.
+	bool request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status,
+			std::vector<uint8_t> &r_body, const timeval *p_timeout = nullptr);
+	void set_short_io_timeout();
+	// Reads last_error under its own lock: every caller in this class takes it.
+	bool has_error() const;
+	// The last tray the host reported, refreshed by get_disk_info().
+	Dictionary tray();
+	// A request whose STATUS_ERROR is turned into get_last_error(), so a caller
+	// reads the host's own explanation of a refusal.
+	bool request_ok(uint32_t p_command, const void *p_data, uint32_t p_size, std::vector<uint8_t> &r_body);
 	void flush_input();
 	void kill_host();
 	void close_socket();
@@ -121,6 +157,38 @@ private:
 	void join_worker();
 	bool wait_for_load();
 
+	// The client's shared state: the socket (one writer at a time, so a game
+	// pushing the light gun once per frame from its own thread cannot
+	// interleave a header with the load worker's payload), the pad state the
+	// worker flushes, and the last error both threads touch. Recursive so a
+	// request can send its message under the same lock. While a request holds it
+	// (a save state, a restore, a disc swap, up to its own socket timeout) an
+	// input frame is dropped instead of waiting: the next frame carries the state.
+	mutable std::recursive_mutex socket_mutex;
+	// The pad state a setter writes and the worker flushes: short, and never the
+	// socket, so a game thread pushing input cannot wait behind a request.
+	mutable std::mutex input_mutex;
+	// The last tray the host reported, so the getters are not a round trip (and
+	// cannot time out) when a HUD asks every frame. A Dictionary is refcounted,
+	// so it has its own lock and is never read under the socket's.
+	mutable std::mutex tray_mutex;
+	Dictionary disk_info_cache;
+	bool disk_info_known = false;
+	// The tray can move without the client asking (a core closes it after the disc
+	// stops spinning), so the cache is dropped every so many frames and the next
+	// getter asks again.
+	unsigned frames_since_tray_query = 0;
+	// The last pointer and gun state, resent on the next frame when the socket
+	// was busy with a request and the frame had to be dropped.
+	godot_libretro_host::PointerState last_pointer = {};
+	bool pointer_pending = false;
+	godot_libretro_host::LightgunState last_lightgun = {};
+	bool lightgun_pending = false;
+	godot_libretro_host::SensorState last_sensor = {};
+	bool sensor_pending = false;
+	// Reading the last error must never wait for the socket: a HUD can ask for it
+	// every frame while another thread saves state or swaps a disc.
+	mutable std::mutex error_mutex;
 	std::string host_path;
 	std::string system_directory = ".";
 	std::string save_directory = ".";

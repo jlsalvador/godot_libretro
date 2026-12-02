@@ -10,7 +10,7 @@ namespace godot_libretro_host {
 
 // Bumped whenever a command or payload changes: the client checks the host's
 // answer at handshake and refuses a binary that speaks another version.
-constexpr uint32_t PROTOCOL_VERSION = 2;
+constexpr uint32_t PROTOCOL_VERSION = 3;
 
 // Largest single message both sides accept. A save state can be large: one
 // from a disc-based core measured 116 MB, so 64 MB was too small and the
@@ -37,6 +37,10 @@ enum Command : uint32_t {
 	CMD_POINTER,
 	CMD_GET_DEVICES,
 	CMD_LIGHTGUN,
+	CMD_SET_DISK_EJECTED,
+	CMD_REPLACE_DISK,
+	CMD_SET_DISK_INDEX,
+	CMD_GET_DISK_INFO,
 };
 
 enum Status : int32_t {
@@ -90,6 +94,26 @@ struct LightgunState {
 	int16_t x;
 	int16_t y;
 	uint32_t flags;
+};
+
+// The emulated tray: an ejection flag, so both ends agree on the payload.
+struct DiskEject {
+	uint32_t ejected;
+};
+
+// The slot a client asks the core to insert, the payload of CMD_SET_DISK_INDEX.
+struct DiskIndex {
+	uint32_t index;
+};
+
+// The tray state, index and image count a client asks for before offering a
+// disc menu. The index follows the interface: an empty tray reports the count
+// or more (that is how libretro says "no disc inserted"), and -1 only appears
+// when the core does not report an index at all.
+struct DiskInfo {
+	uint32_t ejected;
+	int32_t index;
+	uint32_t count;
 };
 
 struct CoreInfo {

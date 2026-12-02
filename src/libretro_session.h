@@ -22,6 +22,7 @@
 
 #include <libretro.h>
 
+#include "frontend_limits.h"
 #include "input_flags.h"
 #include "vulkan_context.h"
 
@@ -62,7 +63,7 @@ class LibretroSession : public RefCounted {
 	// The content is copied into memory only for cores that do not declare
 	// need_fullpath. Past the cap the load falls back to the path, so the cap
 	// bounds the allocation instead of rejecting a load.
-	static constexpr uint64_t ROM_DATA_CAP = 64 * 1024 * 1024;
+	static constexpr uint64_t ROM_DATA_CAP = godot_libretro_host::MAX_CONTENT_BYTES;
 	// A save state larger than this is never captured nor handed to a core.
 	static constexpr uint64_t SAVE_STATE_CAP = 1024 * 1024 * 1024;
 	retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
@@ -154,6 +155,42 @@ class LibretroSession : public RefCounted {
 	// must not be told the gun is aimed at the middle with the trigger released.
 	std::array<std::array<int16_t, 2>, MAX_PLAYERS> port_lightgun = off_screen_lightgun();
 	std::array<uint32_t, MAX_PLAYERS> port_lightgun_flags = off_screen_lightgun_flags();
+	// The path and the bytes of the disc image the core was last handed. The
+	// interface borrows retro_game_info for the duration of the call, but a core
+	// may hold on to either (the ROM path and data are kept the same way), so
+	// they live here until the next swap or the end of the session.
+	std::string disk_image_path;
+	PackedByteArray disk_image_data;
+	// Every image handed over before it, kept alive until the core stops: a core
+	// may still hold a pointer it was given, and an entry here is a few bytes for
+	// a full-path core and the image itself for one that reads from memory.
+	static constexpr size_t RETIRED_IMAGES_MAX = 4;
+	std::vector<std::pair<std::string, PackedByteArray>> retired_disk_images;
+	// The disk-control interface the core installed, if any. The extended one
+	// only adds optional entries to the classic set, so both land in the same
+	// set of pointers and the tray code never branches on which one arrived; the
+	// entries this frontend does not use (adding images, initial image, labels)
+	// are dropped. Its callbacks run on the caller's thread, like every other
+	// core call.
+	struct DiskControl {
+		retro_set_eject_state_t set_eject_state = nullptr;
+		retro_get_eject_state_t get_eject_state = nullptr;
+		retro_get_image_index_t get_image_index = nullptr;
+		retro_set_image_index_t set_image_index = nullptr;
+		retro_get_num_images_t get_num_images = nullptr;
+		retro_replace_image_index_t replace_image_index = nullptr;
+	};
+	// Both libretro interfaces carry the same tray entries, so both fold into the
+	// same set of pointers; the extended one only adds entries this frontend does
+	// not offer (initial image, image path, image label) and they are dropped.
+	static DiskControl fold_disk_control(const retro_disk_control_callback &p_callback);
+	static DiskControl fold_disk_control(const retro_disk_control_ext_callback &p_callback);
+	DiskControl disk_control;
+	bool disk_control_taken = false;
+	// True while retro_load_game runs, so a registration that arrives from there is
+	// known to belong to this game and dropped when the game goes away.
+	bool in_load_game_callback = false;
+	bool disk_control_from_load = false;
 	// Per-port rumble strength (0..1) set by the core through the rumble
 	// interface: 0 = strong (large) motor, 1 = weak (small) motor.
 	std::array<std::array<float, 2>, MAX_PLAYERS> port_rumble = {};
@@ -273,6 +310,8 @@ class LibretroSession : public RefCounted {
 	void _receive_audio(int16_t left, int16_t right);
 	void _receive_audio_batch(const int16_t *data, size_t frames);
 	int16_t _read_input(unsigned port, unsigned device, unsigned index, unsigned id) const;
+	// Closes the tray after a swap without replacing the reason it failed.
+	void close_disk_tray();
 	void _start_hw_render();
 	bool _destroy_core_context();
 	void _stop_hw_render();
@@ -307,6 +346,23 @@ public:
 	// Buttons are named, not counted: "offscreen", "trigger", "reload", "aux_a",
 	// "aux_b", "aux_c", "start", "select" and the four "dpad_" keys.
 	void set_lightgun(int port, const Vector2 &position, const Dictionary &buttons);
+	// The core's emulated disc tray, when it installed the disk-control
+	// interface. The physical sequence is the caller's: open the tray, set the
+	// index or replace the image, close it. replace_disk() does the three steps
+	// itself, but it swaps the image of the current playlist slot, so the slot
+	// it reports afterwards is still the same one: use set_disk_index() to
+	// change disc. Both report false when the core refused the step, and a core
+	// that delays closing the tray is visible through is_disk_ejected().
+	bool has_disk_control() const;
+	bool set_disk_ejected(bool ejected);
+	bool is_disk_ejected();
+	int get_disk_index();
+	int get_disk_count();
+	// The tray in one call, like the client's: "count", "index" and "ejected",
+	// or an empty dictionary when the core has no disk-control interface.
+	Dictionary get_disk_info();
+	bool set_disk_index(int index);
+	bool replace_disk(const String &path);
 	Array get_port_devices(int port) const;
 	void set_controller_port_device(int port, unsigned device);
 	bool get_joypad_button(int port, int button_id) const;

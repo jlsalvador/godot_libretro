@@ -4,6 +4,8 @@ extends SceneTree
 # before a core polls the gun on it.
 const RETRO_DEVICE_LIGHTGUN := 4
 
+const DummyHelpers := preload("res://tests/dummy_helpers.gd")
+
 ## The remote client spawns the core host, loads a core and content, consumes
 ## frames/audio, and stops it. A crash or hang in the host must not affect
 ## this process.
@@ -28,6 +30,15 @@ func _run_test() -> void:
 	client.set_save_directory(save_directory)
 	var core_path := ProjectSettings.globalize_path("res://build/libretro/%s/dummy_libretro.so" % Engine.get_architecture_name())
 	var rom_path := ProjectSettings.globalize_path("res://roms/sample.dmy")
+	# The next disc is a real file under res://: the client resolves the path
+	# before sending it and the host reads its content, so a made-up path would
+	# fail on both counts.
+	var disc_path := "res://build/discs/disc-two.bin"
+	var disc_error := DummyHelpers.write_disc_image(disc_path)
+	if not disc_error.is_empty():
+		_fail(disc_error)
+		return
+	var disc_filesystem_path := ProjectSettings.globalize_path(disc_path)
 	if not client.load_core(core_path):
 		_fail("load_core: " + client.get_last_error())
 		return
@@ -123,6 +134,77 @@ func _run_test() -> void:
 		_fail("the host should forward an offscreen shot, got flags=%d x=%d y=%d" % [
 			offscreen_flags, offscreen_x, offscreen_y])
 		return
+	# The host owns the core's disc tray too: it reports the tray and moves the
+	# slot itself, not only the image behind it.
+	var disk_info: Dictionary = client.get_disk_info()
+	if int(disk_info.get("count", 0)) != 2:
+		_fail("the host should report the core's two discs, got %s" % str(disk_info))
+		return
+	if int(disk_info.get("index", -1)) != 0 or bool(disk_info.get("ejected", true)):
+		_fail("the host should report a closed tray holding disc 0, got %s" % str(disk_info))
+		return
+	if client.set_disk_index(1):
+		_fail("the core must refuse an index while the tray is closed")
+		return
+	if not client.has_disk_control() or client.is_disk_ejected() or client.get_disk_count() != 2:
+		_fail("the host should offer the session's tray surface: control=%s ejected=%s count=%d" % [
+			client.has_disk_control(), client.is_disk_ejected(), client.get_disk_count()])
+		return
+	if client.get_disk_index() != 0:
+		_fail("the host should report disc 0 in the tray, got %d" % client.get_disk_index())
+		return
+	if not client.set_disk_ejected(true) or not client.set_disk_index(1):
+		_fail("the host should move an open tray to disc 1")
+		return
+	# An index at or past the image count is how the interface removes the
+	# disk: the drive reports no current image until one is put back.
+	if not client.set_disk_index(client.get_disk_count()):
+		_fail("the host should accept an empty tray index")
+		return
+	if client.get_disk_index() < client.get_disk_count():
+		_fail("an empty tray should report no image, got index %d of %d" % [
+			client.get_disk_index(), client.get_disk_count()])
+		return
+	if not client.set_disk_index(1):
+		_fail("the host should put disc 1 back into the open tray")
+		return
+	disk_info = client.get_disk_info()
+	if int(disk_info.get("index", -1)) != 1 or not bool(disk_info.get("ejected", false)):
+		_fail("the host should report disc 1 in an open tray, got %s" % str(disk_info))
+		return
+	# replace_disk() opens the tray, replaces the image and closes it again.
+	if not client.replace_disk(disc_path):
+		_fail("the host should swap the disc image")
+		return
+	state = client.create_save_state()
+	if state.size() < 48:
+		_fail("the dummy state is too short: %d bytes" % state.size())
+		return
+	var disk_flags := state.decode_u32(29)
+	var disk_hash := state.decode_u32(33)
+	var expected_disk_flags := (1 << 1) | (1 << 2) | (1 << 3)
+	if state[41] != 1:
+		_fail("the host should let the core install the extended interface")
+		return
+	if disk_flags != expected_disk_flags or disk_hash != DummyHelpers.fnv1a(disc_filesystem_path):
+		_fail("the host should forward the disc swap, got flags=%d hash=%d" % [disk_flags, disk_hash])
+		return
+	if state.decode_u32(42) != 1 or state[46] != 0:
+		_fail("the host should leave disc 1 in a closed tray, got index=%d ejected=%d" % [
+			state.decode_u32(42), state[46]])
+		return
+	# A swap from an empty tray still inserts the image: the host replaces the
+	# first slot instead of the index the core reports as "no image".
+	if not client.set_disk_ejected(true) or not client.set_disk_index(client.get_disk_count()):
+		_fail("the host should report an empty tray")
+		return
+	if not client.replace_disk(disc_path):
+		_fail("the host should insert an image into an empty tray: " + client.get_last_error())
+		return
+	if client.get_disk_index() >= client.get_disk_count():
+		_fail("an inserted image should hold a valid slot, got %d of %d" % [
+			client.get_disk_index(), client.get_disk_count()])
+		return
 	var alive_before := client.is_alive()
 	client.stop()
 	var alive_after := client.is_alive()
@@ -201,6 +283,114 @@ func _run_test() -> void:
 	if cancel_ms > 1000:
 		_fail("stop during a load took %d ms." % cancel_ms)
 		return
+	# A core pinned to the older disk-control interface finds the same tray.
+	# The host child inherits this process's environment, so the pin reaches
+	# its retro_init and only the classic interface is installed.
+	OS.set_environment("DUMMY_DISK_INTERFACE", "plain")
+	var plain_client := CoreHostClient.new()
+	plain_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	plain_client.set_system_directory(system_directory)
+	plain_client.set_save_directory(save_directory)
+	if not plain_client.load_core(core_path):
+		OS.unset_environment("DUMMY_DISK_INTERFACE")
+		_fail("the host should load the dummy for the classic interface: " + plain_client.get_last_error())
+		return
+	OS.unset_environment("DUMMY_DISK_INTERFACE")
+	if not plain_client.load_game(rom_path):
+		_fail("the host should load the ROM for the classic interface: " + plain_client.get_last_error())
+		return
+	if not plain_client.replace_disk(disc_path):
+		_fail("the host should swap the disc image through the classic interface")
+		return
+	var plain_state: PackedByteArray = plain_client.create_save_state()
+	if plain_state.size() < 48 or plain_state.decode_u32(33) != DummyHelpers.fnv1a(disc_filesystem_path):
+		_fail("the host should forward the classic disc swap, got %d bytes and hash %d" % [
+			plain_state.size(), plain_state.decode_u32(33)])
+		return
+	if plain_state[41] != 0:
+		_fail("the host should not install the extended interface when the core pins the classic one")
+		return
+	plain_client.stop()
+
+	# A core that asks for the content in memory (no need_fullpath) receives it
+	# on a disc swap too: the host fills the same game info it fills on load.
+	OS.set_environment("DUMMY_NEED_FULLPATH", "0")
+	var memory_client := CoreHostClient.new()
+	memory_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	memory_client.set_system_directory(system_directory)
+	memory_client.set_save_directory(save_directory)
+	if not memory_client.load_core(core_path):
+		OS.unset_environment("DUMMY_NEED_FULLPATH")
+		_fail("the host should load the dummy for the in-memory path: " + memory_client.get_last_error())
+		return
+	OS.unset_environment("DUMMY_NEED_FULLPATH")
+	# The tray belongs to the running game: before one is loaded, the refusal
+	# says so instead of blaming the core, and the tray reads as empty exactly
+	# like the in-process session reports it.
+	if memory_client.set_disk_ejected(true) \
+			or not memory_client.get_last_error().contains("No game is loaded"):
+		_fail("a tray command before load_game should say no game is loaded, got: " + memory_client.get_last_error())
+		return
+	if not memory_client.has_disk_control():
+		_fail("the core registers its tray in retro_init, before load_game")
+		return
+	var idle_tray: Dictionary = memory_client.get_disk_info()
+	if idle_tray.is_empty() or int(idle_tray.get("count", 0)) != 0 or int(idle_tray.get("index", 0)) != -1:
+		_fail("the tray should read as empty before load_game, got %s" % str(idle_tray))
+		return
+	if not memory_client.load_game(rom_path):
+		_fail("the host should load the ROM for the in-memory path: " + memory_client.get_last_error())
+		return
+	if not memory_client.replace_disk(disc_path):
+		_fail("the host should carry the image content in the swap: " + memory_client.get_last_error())
+		return
+	var memory_state: PackedByteArray = memory_client.create_save_state()
+	if memory_state.size() < 48 or memory_state.decode_u32(33) != DummyHelpers.fnv1a(disc_filesystem_path):
+		_fail("the host should give the core the image it was handed")
+		return
+	memory_client.stop()
+
+	# A core that installs no disk-control interface: the host must report the
+	# missing tray, not an empty one, and refuse every tray command.
+	OS.set_environment("DUMMY_DISK_INTERFACE", "none")
+	var trayless_client := CoreHostClient.new()
+	trayless_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
+	trayless_client.set_system_directory(system_directory)
+	trayless_client.set_save_directory(save_directory)
+	if not trayless_client.load_core(core_path):
+		OS.unset_environment("DUMMY_DISK_INTERFACE")
+		_fail("the host should load the dummy without a tray: " + trayless_client.get_last_error())
+		return
+	OS.unset_environment("DUMMY_DISK_INTERFACE")
+	if not trayless_client.load_game(rom_path):
+		_fail("the host should load the ROM without a tray: " + trayless_client.get_last_error())
+		return
+	if trayless_client.has_disk_control() or not trayless_client.get_disk_info().is_empty():
+		_fail("a core without disk control must report no tray, got %s" % str(trayless_client.get_disk_info()))
+		return
+	if trayless_client.set_disk_ejected(true) or trayless_client.set_disk_index(0) \
+			or trayless_client.replace_disk(disc_path):
+		_fail("every tray command must fail when the core has no disk control")
+		return
+	if not trayless_client.get_last_error().contains("no disc tray"):
+		_fail("the refusal should say why, got: " + trayless_client.get_last_error())
+		return
+	trayless_client.stop()
+
+	# A host from another build answers the handshake with another protocol
+	# version: the client refuses it by name instead of failing later on an
+	# unknown command, which is what a stale binary next to the game would do.
+	var stale_client := CoreHostClient.new()
+	stale_client.set_host_path(ProjectSettings.globalize_path("res://build/fake-host/fake_host"))
+	stale_client.set_system_directory(system_directory)
+	stale_client.set_save_directory(save_directory)
+	if stale_client.load_core(core_path):
+		_fail("a host speaking another protocol version must be refused")
+		return
+	if not stale_client.get_last_error().contains("protocol version"):
+		_fail("the refusal should name the protocol version, got: " + stale_client.get_last_error())
+		return
+	stale_client.stop()
 
 	print("Core host client passed: %d frames, %d audio frames, begin_load %d us." % [frames, audio_frames, begin_us])
 	quit(0)
