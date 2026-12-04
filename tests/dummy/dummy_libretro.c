@@ -286,15 +286,39 @@ void retro_init(void) {
   unsigned options_version = 0;
   if (environment(RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &options_version) &&
       options_version >= 2) {
+    static struct retro_core_option_v2_category categories[] = {
+      { "core", "Core", "Core system settings." },
+      { "graphics", "Graphics > Hardware", "Graphics hardware settings." },
+      { NULL, NULL, NULL }
+    };
     static struct retro_core_option_v2_definition definitions[] = {
-      { "dummy_language", "Language", NULL, "Set the system language.",
-        NULL, NULL,
+      /* desc is the standalone name, desc_categorized the short one a menu
+         shows inside its category: a grouped menu should see "Language". */
+      { "dummy_language", "System Language", "Language",
+        "Set the system language.", NULL, "core",
         { { "1", "English" }, { "0", "Japanese" }, { "2", "German" },
           { NULL, NULL } },
         "1" },
+      { "dummy_renderer", "Video Renderer", "Renderer", "Pick the renderer.",
+        NULL, "graphics",
+        { { "hardware", "Hardware" }, { "software", "Software" },
+          { NULL, NULL } },
+        "hardware" },
+      /* No category: libretro says desc wins even with desc_categorized set,
+         so this option must keep its standalone name. */
+      { "dummy_cursor", "Cursor Visible", "Cursor", "Show the pointer.",
+        NULL, NULL,
+        { { "on", "On" }, { "off", "Off" }, { NULL, NULL } },
+        "on" },
+      /* A category the core never declares: the menu shows the key rather
+         than dropping the option. */
+      { "dummy_overclock", "CPU Overclock", "Overclock", "Raise the clock.",
+        NULL, "unlisted",
+        { { "off", "Off" }, { "on", "On" }, { NULL, NULL } },
+        "off" },
       { NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL }
     };
-    struct retro_core_options_v2 options = { NULL, definitions };
+    struct retro_core_options_v2 options = { categories, definitions };
     environment(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &options);
   }
   environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);

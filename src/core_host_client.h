@@ -117,7 +117,11 @@ public:
 	String get_core_version() const;
 	String get_core_extensions() const;
 	// Every option the core published: {key: {"description": String,
-	// "values": PackedStringArray}}. Empty when the core published none.
+	// "values": PackedStringArray, "labels": PackedStringArray,
+	// "default": String, "category": String, "category_label": String,
+	// "category_order": int}}. The description is the short name a grouped
+	// menu shows when the option has a category. Empty when the core
+	// published none.
 	Dictionary get_core_options();
 	Array get_port_devices(int p_port);
 	String get_last_error() const;

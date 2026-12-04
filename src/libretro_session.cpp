@@ -740,6 +740,8 @@ void LibretroSession::stop() {
 	{
 		std::lock_guard<std::mutex> lock(options_mutex);
 		core_option_defaults.clear();
+		core_option_definitions.clear();
+		core_option_categories.clear();
 	}
 	core_option_value.clear();
 	core_options_dirty = false;
@@ -1498,14 +1500,18 @@ void LibretroSession::_store_core_option_variable(const retro_variable *p_variab
 	if (values.empty()) {
 		return;
 	}
+	CoreOptionDefinition definition;
+	definition.description = description;
+	definition.values = values;
 	std::lock_guard<std::mutex> lock(options_mutex);
 	core_option_defaults[p_variable->key] = values.front().value;
-	core_option_definitions[p_variable->key] = { description, values };
+	core_option_definitions[p_variable->key] = definition;
 }
 
 
 void LibretroSession::_store_core_option_values(const std::string &p_key, const std::string &p_description,
-		const retro_core_option_value *p_values, const char *p_default_value) {
+		const retro_core_option_value *p_values, const char *p_default_value,
+		const char *p_category_key) {
 	if (p_key.empty()) {
 		return;
 	}
@@ -1525,8 +1531,48 @@ void LibretroSession::_store_core_option_values(const std::string &p_key, const 
 	}
 	const std::string default_value = p_default_value && p_default_value[0] ? p_default_value : definition.values.front().value;
 	std::lock_guard<std::mutex> lock(options_mutex);
+	if (p_category_key && p_category_key[0]) {
+		definition.category_key = p_category_key;
+		const auto category = core_option_categories.find(definition.category_key);
+		if (category != core_option_categories.end()) {
+			definition.category_label = category->second.label;
+			definition.category_order = category->second.order;
+		} else {
+			// A category the core referenced but did not declare: show its
+			// key rather than dropping the option from its group.
+			definition.category_label = definition.category_key;
+		}
+	}
 	core_option_defaults[p_key] = default_value;
 	core_option_definitions[p_key] = definition;
+}
+
+
+void LibretroSession::_store_core_option_categories(const retro_core_option_v2_category *p_categories) {
+	std::lock_guard<std::mutex> lock(options_mutex);
+	core_option_categories.clear();
+	int order = 0;
+	for (const retro_core_option_v2_category *category = p_categories;
+			category && category->key; ++category, ++order) {
+		CoreOptionCategory stored;
+		stored.order = order;
+		stored.label = category->desc && category->desc[0] ? category->desc : category->key;
+		core_option_categories[category->key] = stored;
+	}
+}
+
+// The name a menu that groups by category shows. A v2 core sets
+// desc_categorized to the short label that fits inside the category: an option
+// is "Scale" under "HD Mode 7", not "HD Mode 7 - Scale". desc carries the
+// standalone name a flat list needs. libretro's rule: desc wins when either it
+// or category_key is empty.
+static const char *core_option_name(const retro_core_option_v2_definition &p_definition) {
+	const bool categorized = p_definition.category_key && p_definition.category_key[0]
+			&& p_definition.desc_categorized && p_definition.desc_categorized[0];
+	if (categorized) {
+		return p_definition.desc_categorized;
+	}
+	return p_definition.desc ? p_definition.desc : "";
 }
 
 
@@ -1543,8 +1589,8 @@ void LibretroSession::_store_core_option_v2_definition(const retro_core_option_v
 	if (!p_definition || !p_definition->key) {
 		return;
 	}
-	_store_core_option_values(p_definition->key, p_definition->desc ? p_definition->desc : "",
-			p_definition->values, p_definition->default_value);
+	_store_core_option_values(p_definition->key, core_option_name(*p_definition),
+			p_definition->values, p_definition->default_value, p_definition->category_key);
 }
 
 Dictionary LibretroSession::get_core_options() const {
@@ -1553,6 +1599,9 @@ Dictionary LibretroSession::get_core_options() const {
 	for (const auto &entry : core_option_definitions) {
 		Dictionary option;
 		option["description"] = String(entry.second.description.c_str());
+		option["category"] = String(entry.second.category_key.c_str());
+		option["category_label"] = String(entry.second.category_label.c_str());
+		option["category_order"] = entry.second.category_order;
 		PackedStringArray values;
 		PackedStringArray labels;
 		for (const auto &value : entry.second.values) {
@@ -1851,6 +1900,7 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			if (!options->definitions) {
 				return false;
 			}
+			active_session->_store_core_option_categories(options->categories);
 			for (const auto *definition = options->definitions; definition->key; ++definition) {
 				active_session->_store_core_option_v2_definition(definition);
 			}
@@ -1865,6 +1915,7 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			if (!options || !options->definitions) {
 				return false;
 			}
+			active_session->_store_core_option_categories(options->categories);
 			for (const auto *definition = options->definitions; definition->key; ++definition) {
 				active_session->_store_core_option_v2_definition(definition);
 			}

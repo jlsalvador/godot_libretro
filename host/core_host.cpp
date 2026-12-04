@@ -53,6 +53,19 @@ constexpr size_t MAX_CONTENT_SIZE = static_cast<size_t>(godot_libretro_host::MAX
 
 struct Host;
 
+// The name a menu that groups by category shows, the same rule the session
+// applies: v2 cores set desc_categorized to the short label that fits inside
+// its category, and desc to the standalone name. libretro says desc wins when
+// either it or category_key is empty.
+const char *option_name(const retro_core_option_v2_definition &p_definition) {
+	const bool categorized = p_definition.category_key && p_definition.category_key[0]
+			&& p_definition.desc_categorized && p_definition.desc_categorized[0];
+	if (categorized) {
+		return p_definition.desc_categorized;
+	}
+	return p_definition.desc ? p_definition.desc : "";
+}
+
 struct CoreCommand {
 	uint32_t type = 0;
 	std::vector<uint8_t> payload;
@@ -237,9 +250,17 @@ struct Host {
 	};
 	struct OptionDefinition {
 		std::string description;
+		std::string category_key;
+		std::string category_label;
+		int category_order = -1;
 		std::vector<OptionValue> values;
 	};
+	struct OptionCategory {
+		int order = -1;
+		std::string label;
+	};
 	std::map<std::string, OptionDefinition> option_definitions;
+	std::map<std::string, OptionCategory> option_categories;
 	struct PortDeviceOption {
 		unsigned id = 0;
 		std::string label;
@@ -359,7 +380,8 @@ struct Host {
 	// Keeps a definition with one label per value: the label is what a menu
 	// shows, the value is what the core receives.
 	void store_option_values(const std::string &key, const std::string &description,
-			const retro_core_option_value *values, const char *default_value) {
+			const retro_core_option_value *values, const char *default_value,
+			const char *category_key = nullptr) {
 		if (key.empty()) {
 			return;
 		}
@@ -379,8 +401,34 @@ struct Host {
 		}
 		const std::string fallback = default_value && default_value[0] ? default_value : definition.values.front().value;
 		std::lock_guard<std::mutex> lock(options_mutex);
+		if (category_key && category_key[0]) {
+			definition.category_key = category_key;
+			const auto category = option_categories.find(definition.category_key);
+			if (category != option_categories.end()) {
+				definition.category_label = category->second.label;
+				definition.category_order = category->second.order;
+			} else {
+				definition.category_label = definition.category_key;
+			}
+		}
 		option_defaults[key] = fallback;
 		option_definitions[key] = definition;
+	}
+
+	// Keeps the categories a v2 option set declared, in the order the core
+	// listed them; a menu groups its rows by this instead of guessing from
+	// option names.
+	void store_option_categories(const retro_core_option_v2_category *categories) {
+		std::lock_guard<std::mutex> lock(options_mutex);
+		option_categories.clear();
+		int order = 0;
+		for (const retro_core_option_v2_category *category = categories;
+				category && category->key; ++category, ++order) {
+			OptionCategory stored;
+			stored.order = order;
+			stored.label = category->desc && category->desc[0] ? category->desc : category->key;
+			option_categories[category->key] = stored;
+		}
 	}
 
 	bool environment(unsigned command, void *data) {
@@ -497,9 +545,10 @@ struct Host {
 				if (!options->definitions) {
 					return false;
 				}
+				store_option_categories(options->categories);
 				for (const auto *definition = options->definitions; definition->key; ++definition) {
-					store_option_values(definition->key, definition->desc ? definition->desc : "",
-							definition->values, definition->default_value);
+					store_option_values(definition->key, option_name(*definition),
+							definition->values, definition->default_value, definition->category_key);
 				}
 				return true;
 			}
@@ -512,9 +561,10 @@ struct Host {
 				if (!options || !options->definitions) {
 					return false;
 				}
+				store_option_categories(options->categories);
 				for (const auto *definition = options->definitions; definition->key; ++definition) {
-					store_option_values(definition->key, definition->desc ? definition->desc : "",
-							definition->values, definition->default_value);
+					store_option_values(definition->key, option_name(*definition),
+							definition->values, definition->default_value, definition->category_key);
 				}
 				return true;
 			}
@@ -607,8 +657,11 @@ struct Host {
 						start = pipe + 1;
 					}
 					if (!values.empty()) {
+						OptionDefinition definition;
+						definition.description = description;
+						definition.values = values;
 						option_defaults[variable->key] = values.front().value;
-						option_definitions[variable->key] = { description, values };
+						option_definitions[variable->key] = definition;
 					}
 				}
 				return true;
@@ -1128,6 +1181,15 @@ struct Host {
 			memset(sensor_accel, 0, sizeof(sensor_accel));
 			memset(sensor_gyro, 0, sizeof(sensor_gyro));
 		}
+		// The options the core published belong to it, categories included.
+		// Only the values the caller chose survive, so a core loaded later can
+		// not read another core's lists.
+		{
+			std::lock_guard<std::mutex> lock(options_mutex);
+			option_defaults.clear();
+			option_definitions.clear();
+			option_categories.clear();
+		}
 		if (core_handle) {
 			dlclose(core_handle);
 			core_handle = nullptr;
@@ -1430,6 +1492,11 @@ struct Host {
 							put_string(body, entry.second.description);
 							const auto fallback = option_defaults.find(entry.first);
 							put_string(body, fallback != option_defaults.end() ? fallback->second : std::string());
+							put_string(body, entry.second.category_key);
+							put_string(body, entry.second.category_label);
+							// -1, the "no category" order, travels as 0xffffffff
+							// and the client reads it back as a signed int.
+							put_u32(body, static_cast<uint32_t>(entry.second.category_order));
 							put_u32(body, static_cast<uint32_t>(entry.second.values.size()));
 							for (const auto &value : entry.second.values) {
 								put_string(body, value.value);

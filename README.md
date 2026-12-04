@@ -27,6 +27,19 @@ and hand the resulting `<core>_libretro.so` to
 runtime through the Libretro C API; the extension never links them, so their
 licenses stay inside their own binaries.
 
+## Core options
+
+`LibretroSession.get_core_options()` (and `CoreHostClient.get_core_options()`)
+returns one entry per option the core published: `description`, `values`,
+`labels` and `default`, plus the option's `category`, `category_label` and
+`category_order` when the core declares v2 categories. A menu can group rows
+in the order the core asked for: `description` is then the short name the
+core wrote for a grouped list (an option is "Scale" inside "HD Mode 7", not
+"HD Mode 7 - Scale"), and it falls back to the standalone name when the option
+has no category. A core without categories carries an empty key and label and
+an order of `-1`, and an option that names a category the core never declared
+shows that key as its label, so nothing silently drops out of the menu.
+
 ## Layout
 
 - `src/`: the GDExtension sources (MIT, see `LICENSE`).

@@ -31,6 +31,44 @@ func _run_test() -> void:
 		session.stop()
 		quit(1)
 		return
+	if str(language.get("description", "")) != "Language":
+		push_error("a categorized option should show its short name, got %s." % str(language))
+		session.stop()
+		quit(1)
+		return
+	if str(language.get("category", "")) != "core" \
+			or str(language.get("category_label", "")) != "Core" \
+			or int(language.get("category_order", -1)) != 0:
+		push_error("v2 core options should carry their category, got %s." % str(language))
+		session.stop()
+		quit(1)
+		return
+	var renderer: Dictionary = options.get("dummy_renderer", {})
+	if str(renderer.get("description", "")) != "Renderer" \
+			or str(renderer.get("category", "")) != "graphics" \
+			or str(renderer.get("category_label", "")) != "Graphics > Hardware" \
+			or int(renderer.get("category_order", -1)) != 1:
+		push_error("a second category should keep its key, label and order, got %s." % str(renderer))
+		session.stop()
+		quit(1)
+		return
+	var cursor: Dictionary = options.get("dummy_cursor", {})
+	if str(cursor.get("description", "")) != "Cursor Visible" \
+			or str(cursor.get("category", "")) != "" \
+			or int(cursor.get("category_order", 0)) != -1:
+		push_error("an option without a category should keep its standalone name, got %s." % str(cursor))
+		session.stop()
+		quit(1)
+		return
+	var overclock: Dictionary = options.get("dummy_overclock", {})
+	if str(overclock.get("description", "")) != "Overclock" \
+			or str(overclock.get("category", "")) != "unlisted" \
+			or str(overclock.get("category_label", "")) != "unlisted" \
+			or int(overclock.get("category_order", 0)) != -1:
+		push_error("an undeclared category should show its key, got %s." % str(overclock))
+		session.stop()
+		quit(1)
+		return
 	if session.get_save_directory() != save_directory or not DirAccess.dir_exists_absolute(save_directory):
 		push_error("Libretro should create and use its configured save directory.")
 		session.stop()

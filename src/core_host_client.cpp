@@ -1184,8 +1184,14 @@ Dictionary CoreHostClient::get_core_options() {
 		std::string key;
 		std::string description;
 		std::string default_value;
+		std::string category_key;
+		std::string category_label;
+		// Read as the bits the wire carries; -1 (no category) is 0xffffffff.
+		uint32_t category_order_bits = 0;
 		uint32_t value_count = 0;
-		if (!read_string(key) || !read_string(description) || !read_string(default_value) || !read_u32(value_count)) {
+		if (!read_string(key) || !read_string(description) || !read_string(default_value)
+				|| !read_string(category_key) || !read_string(category_label)
+				|| !read_u32(category_order_bits) || !read_u32(value_count)) {
 			return result;
 		}
 		PackedStringArray values;
@@ -1201,6 +1207,9 @@ Dictionary CoreHostClient::get_core_options() {
 		}
 		Dictionary option;
 		option["description"] = String(description.c_str());
+		option["category"] = String(category_key.c_str());
+		option["category_label"] = String(category_label.c_str());
+		option["category_order"] = static_cast<int32_t>(category_order_bits);
 		option["values"] = values;
 		option["labels"] = labels;
 		option["default"] = String(default_value.c_str());

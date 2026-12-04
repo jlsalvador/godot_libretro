@@ -47,6 +47,34 @@ func _run_test() -> void:
 	if not labels.has("English") or not labels.has("Japanese"):
 		_fail("the host should carry option labels, got %s" % str(labels))
 		return
+	if str(language.get("description", "")) != "Language":
+		_fail("the host should carry the categorized option's short name, got %s" % str(language))
+		return
+	if str(language.get("category", "")) != "core" \
+			or str(language.get("category_label", "")) != "Core" \
+			or int(language.get("category_order", -1)) != 0:
+		_fail("the host should carry the option's category, got %s" % str(language))
+		return
+	var renderer: Dictionary = options.get("dummy_renderer", {})
+	if str(renderer.get("description", "")) != "Renderer" \
+			or str(renderer.get("category", "")) != "graphics" \
+			or str(renderer.get("category_label", "")) != "Graphics > Hardware" \
+			or int(renderer.get("category_order", -1)) != 1:
+		_fail("the host should keep the core's category order, got %s" % str(renderer))
+		return
+	var cursor: Dictionary = options.get("dummy_cursor", {})
+	if str(cursor.get("description", "")) != "Cursor Visible" \
+			or str(cursor.get("category", "")) != "" \
+			or int(cursor.get("category_order", 0)) != -1:
+		_fail("an option without a category should keep its standalone name, got %s" % str(cursor))
+		return
+	var overclock: Dictionary = options.get("dummy_overclock", {})
+	if str(overclock.get("description", "")) != "Overclock" \
+			or str(overclock.get("category", "")) != "unlisted" \
+			or str(overclock.get("category_label", "")) != "unlisted" \
+			or int(overclock.get("category_order", 0)) != -1:
+		_fail("an undeclared category should show its key, got %s" % str(overclock))
+		return
 	var devices: Array = client.get_port_devices(0)
 	var device_labels: Array = []
 	for device in devices:
