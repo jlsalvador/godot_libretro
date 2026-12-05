@@ -145,6 +145,8 @@ public:
 	~ActiveSessionScope() {
 		active_session = previous_session;
 	}
+	ActiveSessionScope(const ActiveSessionScope &) = delete;
+	ActiveSessionScope &operator=(const ActiveSessionScope &) = delete;
 };
 
 // Process-wide cache of isolated core copies. A fresh copy per load, loaded
@@ -166,7 +168,7 @@ CoreCopyCache &core_copy_cache() {
 	return *cache;
 }
 
-// A core can call the frontend from threads it created itself (dolphin pushes
+// A core can call the frontend from threads it created itself (it pushes
 // audio and its log from its emulation thread), where the thread-local session
 // is unset. Each session registers the address range of its core image, so a
 // callback is attributed to the session whose core made the call even without
@@ -187,6 +189,9 @@ CallbackRegistry &callback_registry() {
 	return *registry;
 }
 
+// Attributed via __builtin_return_address (requires the caller to be inlined
+// into the core image; a -O0 build without inlining still resolves through
+// the range check below as long as the call comes from the core image).
 LibretroSession *session_for_callback(void *p_return_address) {
 	if (active_session) {
 		return active_session;
@@ -201,6 +206,12 @@ LibretroSession *session_for_callback(void *p_return_address) {
 		if (entry.begin != 0 && address >= entry.begin && address < entry.end) {
 			return entry.session;
 		}
+	}
+	// A call from a helper library the core loaded misses every registered
+	// range; with a single session it can only belong to it. With several,
+	// the call is dropped rather than misattributed.
+	if (registry.sessions.size() == 1) {
+		return registry.sessions[0].session;
 	}
 	return nullptr;
 }
@@ -280,6 +291,7 @@ void LibretroSession::_bind_methods() {
 }
 
 LibretroSession::~LibretroSession() {
+	being_destroyed = true;
 	stop();
 }
 
@@ -379,6 +391,20 @@ void *LibretroSession::_acquire_core_copy(const std::string &p_path, std::string
 #endif
 	// Fallback for a kernel without memfd or a core that needs files beside
 	// it ($ORIGIN): a unique copy next to the core, unlinked after loading.
+	// A crash between the copy and the unlink leaves a stale copy behind, so
+	// older ones are swept first; the sweep is best-effort and never fails
+	// the load.
+	{
+		std::error_code dir_error;
+		const std::string prefix = std::filesystem::path(p_path).filename().string() + ".roomvr-load-";
+		for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::path(p_path).parent_path(), dir_error)) {
+			std::error_code name_error;
+			const std::string name = entry.path().filename().string();
+			if (name.compare(0, prefix.size(), prefix) == 0) {
+				std::filesystem::remove(entry.path(), name_error);
+			}
+		}
+	}
 	static std::atomic<unsigned> load_counter{0};
 	char suffix[96];
 	std::snprintf(suffix, sizeof(suffix), ".roomvr-load-%llu-%u",
@@ -511,6 +537,7 @@ bool LibretroSession::load_core(const String &p_path) {
 }
 
 void LibretroSession::set_save_directory(const String &p_path) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	// The core receives this path verbatim, so res:// and user:// are resolved
 	// here; an empty value means "use the default base".
 	save_directory_override = p_path.is_empty() ? std::string() : ProjectSettings::get_singleton()->globalize_path(p_path).simplify_path().utf8().get_data();
@@ -531,6 +558,7 @@ String LibretroSession::get_save_ram_path() const {
 }
 
 void LibretroSession::set_system_directory(const String &p_path) {
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
 	// Same path rule as the save base: the core receives this verbatim.
 	system_directory_override = p_path.is_empty() ? std::string() : ProjectSettings::get_singleton()->globalize_path(p_path).simplify_path().utf8().get_data();
 	// Same rule as the save base: the core already resolved this one when it
@@ -590,6 +618,9 @@ bool LibretroSession::load_game(const String &p_path) {
 		// destroyed afterwards, never while those threads still run.
 		core_unload_game();
 		game_loaded = false;
+		rom_path.clear();
+		rom_data.clear();
+		save_ram_path.clear();
 		_stop_hw_render();
 		if (disk_control_from_load) {
 			// The interface was installed by the game that just went away, so it
@@ -619,9 +650,14 @@ bool LibretroSession::load_game(const String &p_path) {
 	const String game_path = ProjectSettings::get_singleton()->globalize_path(p_path);
 	rom_path = game_path.utf8().get_data();
 	// The API requires the content in retro_game_info.data unless the core
-	// declares need_fullpath. A ROM past the cap is offered by path only: a
-	// core that accepts the path still loads, and the allocation stays
-	// bounded without the cap becoming a load error by itself.
+	// declares need_fullpath. Content past the cap is refused: handing a core
+	// that expects memory a null pointer would violate the API, and the
+	// path-only fallback is only valid for cores that asked for it.
+	if (!core_needs_fullpath && file_size > ROM_DATA_CAP) {
+		last_error = "ROM file is too large to load into memory.";
+		rom_path.clear();
+		return false;
+	}
 	const bool wants_data = !core_needs_fullpath && file_size <= ROM_DATA_CAP;
 	rom_data.clear();
 	if (wants_data) {
@@ -643,20 +679,27 @@ bool LibretroSession::load_game(const String &p_path) {
 		in_load_game_callback = false;
 		if (!loaded) {
 			last_error = "Libretro core rejected the ROM.";
+			rom_path.clear();
+			rom_data.clear();
 			// A core can take a hardware render device before rejecting the
 			// ROM; drop the request so a later load starts from a clean one.
 			_stop_hw_render();
 			return false;
 		}
 		game_loaded = true;
-		// Libretro's default port device is a standard gamepad. Cores such as
-		// dolphin leave every port disconnected until the frontend says
+		// Libretro's default port device is a standard gamepad. Some cores
+		// leave every port disconnected until the frontend says
 		// otherwise, so the caller is not the only one that has to know:
 		// apply the default here and let set_controller_port_device() change
-		// a port afterwards (the PCSX ReARMed analog pad, for example).
+		// a port afterwards (an analog pad, for example).
 		if (controller_port_device) {
+			{
+				std::lock_guard<std::mutex> input_lock(input_mutex);
+				for (unsigned port = 0; port < MAX_PLAYERS; port++) {
+					port_wiring[port] = RETRO_DEVICE_JOYPAD;
+				}
+			}
 			for (unsigned port = 0; port < MAX_PLAYERS; port++) {
-				port_wiring[port] = RETRO_DEVICE_JOYPAD;
 				controller_port_device(port, RETRO_DEVICE_JOYPAD);
 			}
 		}
@@ -671,8 +714,8 @@ bool LibretroSession::load_game(const String &p_path) {
 		get_system_av_info(&av_info);
 		video_width = av_info.geometry.base_width;
 		video_height = av_info.geometry.base_height;
-		frames_per_second = av_info.timing.fps;
-		audio_sample_rate = av_info.timing.sample_rate;
+		frames_per_second.store(av_info.timing.fps);
+		audio_sample_rate.store(av_info.timing.sample_rate);
 	}
 	// The load itself succeeded. A core that reports no geometry yet is not a
 	// load failure: hardware-rendering cores report it from the frame they
@@ -745,11 +788,12 @@ void LibretroSession::stop() {
 	}
 	core_option_value.clear();
 	core_options_dirty = false;
-	serialization_quirks = 0;
+	serialization_quirks.store(0);
 	{
 		std::lock_guard<std::mutex> lock(log_mutex);
 		core_log_lines.clear();
 		env_trace_lines.clear();
+		hw_readback_error.clear();
 	}
 	audio_trace_frames = 0;
 	audio_trace_batches = 0;
@@ -757,8 +801,7 @@ void LibretroSession::stop() {
 	core_name.clear();
 	core_version.clear();
 	core_extensions.clear();
-	hw_readback_error.clear();
-	pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+	pixel_format.store(RETRO_PIXEL_FORMAT_0RGB1555);
 	rumble_interface_taken = false;
 	disk_control = {};
 	disk_control_taken = false;
@@ -766,8 +809,8 @@ void LibretroSession::stop() {
 	disk_image_path.clear();
 	disk_image_data.clear();
 	retired_disk_images.clear();
-	frames_per_second = 60.0;
-	audio_sample_rate = 48000.0;
+	frames_per_second.store(60.0);
+	audio_sample_rate.store(48000.0);
 	save_directory_core.clear();
 	save_ram_path.clear();
 	frames_since_save = 0;
@@ -778,6 +821,9 @@ void LibretroSession::stop() {
 		port_pointer = {};
 		port_pointer_pressed = {};
 		port_wiring = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+		for (auto &devices : port_devices) {
+			devices.clear();
+		}
 		port_lightgun = off_screen_lightgun();
 		port_lightgun_flags = off_screen_lightgun_flags();
 	}
@@ -797,7 +843,7 @@ void LibretroSession::_start_hw_render() {
 		return;
 	}
 	// The device is built here, not while the core is inside
-	// retro_load_game: cores such as dolphin probe their own graphics
+	// retro_load_game: some cores probe their own graphics
 	// backend during the load (they create a temporary instance) and unload
 	// their Vulkan function table when the probe ends, which leaves the
 	// device's cached entry points null before context_reset uses them.
@@ -898,7 +944,8 @@ bool LibretroSession::_destroy_core_context() {
 	// The callback runs on a worker: a core that never returns from its own
 	// teardown must not freeze the frame loop. The active scope keeps the
 	// environment callbacks resolving to this session from that thread.
-	pending_context_destroy = std::async(std::launch::async, [this]() {
+	pending_context_destroy = std::async(std::launch::async, [this, keep_alive = Ref<LibretroSession>(this)]() {
+		(void)keep_alive;
 		ActiveSessionScope active_scope(this);
 		hw_render_request.context_destroy();
 	});
@@ -923,7 +970,9 @@ bool LibretroSession::_destroy_core_context() {
 		std::lock_guard<std::mutex> lock(context_destroy_mutex());
 		context_destroy_hangs().insert(key);
 	}
-	zombie_sessions().push_back(Ref<LibretroSession>(this));
+	if (!being_destroyed) {
+		zombie_sessions().push_back(Ref<LibretroSession>(this));
+	}
 	core_context_zombie = true;
 	// The future and the worker are kept with the quarantined session: if the
 	// callback ever returns, it does so into an isolated core copy, and the
@@ -1061,7 +1110,7 @@ bool LibretroSession::restore_save_state(const PackedByteArray &p_state) {
 	// Unless the core declared variable-sized states, it expects exactly the
 	// size it reports now; anything else is a truncated or foreign state that
 	// it would read past the end of.
-	if (serialize_size && !(serialization_quirks & RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE)) {
+	if (serialize_size && !(serialization_quirks.load() & RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE)) {
 		const size_t expected = serialize_size();
 		if (expected != 0 && static_cast<size_t>(state_size) != expected) {
 			last_error = "The save state does not match the size this core expects.";
@@ -1215,27 +1264,6 @@ int LibretroSession::get_disk_count() {
 	return static_cast<int>(disk_control.get_num_images());
 }
 
-LibretroSession::DiskControl LibretroSession::fold_disk_control(const retro_disk_control_callback &p_callback) {
-	DiskControl control;
-	control.set_eject_state = p_callback.set_eject_state;
-	control.get_eject_state = p_callback.get_eject_state;
-	control.get_image_index = p_callback.get_image_index;
-	control.set_image_index = p_callback.set_image_index;
-	control.get_num_images = p_callback.get_num_images;
-	control.replace_image_index = p_callback.replace_image_index;
-	return control;
-}
-
-LibretroSession::DiskControl LibretroSession::fold_disk_control(const retro_disk_control_ext_callback &p_callback) {
-	DiskControl control;
-	control.set_eject_state = p_callback.set_eject_state;
-	control.get_eject_state = p_callback.get_eject_state;
-	control.get_image_index = p_callback.get_image_index;
-	control.set_image_index = p_callback.set_image_index;
-	control.get_num_images = p_callback.get_num_images;
-	control.replace_image_index = p_callback.replace_image_index;
-	return control;
-}
 
 void LibretroSession::close_disk_tray() {
 	// Closing after a failure must not replace the reason the swap failed.
@@ -1401,7 +1429,10 @@ void LibretroSession::set_controller_port_device(int p_port, unsigned p_device) 
 		return;
 	}
 	ActiveSessionScope active_scope(this);
-	port_wiring[p_port] = p_device;
+	{
+		std::lock_guard<std::mutex> input_lock(input_mutex);
+		port_wiring[p_port] = p_device;
+	}
 	controller_port_device(static_cast<unsigned>(p_port), p_device);
 }
 
@@ -1663,21 +1694,18 @@ String LibretroSession::get_core_name() const { return String(core_name.c_str())
 String LibretroSession::get_core_version() const { return String(core_version.c_str()); }
 String LibretroSession::get_core_extensions() const { return String(core_extensions.c_str()); }
 unsigned LibretroSession::get_video_width() const {
-	std::lock_guard<std::mutex> lock(output_mutex);
-	return video_width;
+	return video_width.load();
 }
 
 unsigned LibretroSession::get_video_height() const {
-	std::lock_guard<std::mutex> lock(output_mutex);
-	return video_height;
+	return video_height.load();
 }
 
 unsigned LibretroSession::get_video_frames_received() const {
-	std::lock_guard<std::mutex> lock(output_mutex);
-	return video_frames_received;
+	return video_frames_received.load();
 }
-double LibretroSession::get_frames_per_second() const { return frames_per_second; }
-double LibretroSession::get_audio_sample_rate() const { return audio_sample_rate; }
+double LibretroSession::get_frames_per_second() const { return frames_per_second.load(); }
+double LibretroSession::get_audio_sample_rate() const { return audio_sample_rate.load(); }
 bool LibretroSession::is_core_loaded() const { return core_initialized; }
 bool LibretroSession::is_game_loaded() const { return game_loaded; }
 
@@ -1813,12 +1841,12 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			if (format != RETRO_PIXEL_FORMAT_0RGB1555 && format != RETRO_PIXEL_FORMAT_RGB565 && format != RETRO_PIXEL_FORMAT_XRGB8888) {
 				return false;
 			}
-			active_session->pixel_format = format;
+			active_session->pixel_format.store(format);
 			return true;
 		}
 		case RETRO_ENVIRONMENT_GET_CAN_DUPE:
 			if (p_data) {
-				// Some cores (e.g. Gambatte) refuse to load without dupe
+				// Some cores refuse to load without dupe
 				// support; repeated frames re-expose the last buffer.
 				*static_cast<bool *>(p_data) = true;
 				return true;
@@ -2099,7 +2127,7 @@ bool LibretroSession::_environment_callback_impl(unsigned p_command, void *p_dat
 			*quirks |= RETRO_SERIALIZATION_QUIRK_FRONT_VARIABLE_SIZE;
 			// Kept to know whether an incoming state may legitimately differ
 			// from the size the core reports right now.
-			active_session->serialization_quirks = *quirks;
+			active_session->serialization_quirks.store(*quirks);
 			return true;
 		}
 		case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT: {
@@ -2196,13 +2224,15 @@ void LibretroSession::_receive_hw_video(unsigned p_width, unsigned p_height) {
 		snprintf(line, sizeof(line), "first hardware frame %ux%u", p_width, p_height);
 		_trace_line(line);
 	}
-	if (!error.empty() && error != hw_readback_error) {
+	if (!error.empty()) {
 		// Report a readback failure once: a broken core would flood the log.
-		hw_readback_error = error;
 		std::lock_guard<std::mutex> lock(log_mutex);
-		core_log_lines.push_back("Vulkan readback: " + error);
-		while (core_log_lines.size() > CORE_LOG_LINES_MAX) {
-			core_log_lines.pop_front();
+		if (error != hw_readback_error) {
+			hw_readback_error = error;
+			core_log_lines.push_back("Vulkan readback: " + error);
+			while (core_log_lines.size() > CORE_LOG_LINES_MAX) {
+				core_log_lines.pop_front();
+			}
 		}
 	}
 }
@@ -2234,15 +2264,23 @@ int16_t LibretroSession::_input_state_callback(unsigned p_port, unsigned p_devic
 }
 
 void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsigned p_height, size_t p_pitch) {
+	// Cap absurd geometry before the multiply below: a faulty core must not
+	// turn a frame into a multi-gigabyte allocation.
+	static constexpr unsigned FRAME_DIM_MAX = 8192;
+	if (p_width == 0 || p_height == 0 || p_width > FRAME_DIM_MAX || p_height > FRAME_DIM_MAX) {
+		return;
+	}
+	const retro_pixel_format format = pixel_format.load();
+	const size_t bpp = (format == RETRO_PIXEL_FORMAT_XRGB8888) ? 4 : 2;
+	if (p_pitch < static_cast<size_t>(p_width) * bpp) {
+		return;
+	}
 	std::lock_guard<std::mutex> lock(output_mutex);
 	if (!p_data) {
 		// Duplicate frame: re-expose the previous buffer when one exists.
 		if (!video_rgba.empty()) {
 			video_frames_received++;
 		}
-		return;
-	}
-	if (p_width == 0 || p_height == 0) {
 		return;
 	}
 	video_width = p_width;
@@ -2253,7 +2291,7 @@ void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsig
 		const uint8_t *row = source + static_cast<size_t>(y) * p_pitch;
 		for (unsigned x = 0; x < p_width; x++) {
 			uint8_t *destination = &video_rgba[(static_cast<size_t>(y) * p_width + x) * 4];
-			if (pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
+			if (format == RETRO_PIXEL_FORMAT_XRGB8888) {
 				uint32_t pixel;
 				std::memcpy(&pixel, row + static_cast<size_t>(x) * 4, sizeof(pixel));
 				destination[0] = static_cast<uint8_t>((pixel >> 16) & 0xFF);
@@ -2262,7 +2300,7 @@ void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsig
 			} else {
 				uint16_t pixel;
 				std::memcpy(&pixel, row + static_cast<size_t>(x) * 2, sizeof(pixel));
-				if (pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
+				if (format == RETRO_PIXEL_FORMAT_RGB565) {
 					destination[0] = expand_5bit((pixel >> 11) & 0x1F);
 					destination[1] = expand_6bit((pixel >> 5) & 0x3F);
 					destination[2] = expand_5bit(pixel & 0x1F);
@@ -2278,14 +2316,18 @@ void LibretroSession::_receive_video(const void *p_data, unsigned p_width, unsig
 	video_frames_received++;
 }
 
-void LibretroSession::_receive_audio(int16_t p_left, int16_t p_right) {
-	std::lock_guard<std::mutex> lock(audio_mutex);
-	audio_ring.push_back(p_left);
-	audio_ring.push_back(p_right);
+void LibretroSession::trim_audio_ring() {
 	if (audio_ring.size() > AUDIO_RING_MAX_SAMPLES) {
 		audio_ring.erase(audio_ring.begin(),
 				audio_ring.begin() + (audio_ring.size() - AUDIO_RING_MAX_SAMPLES));
 	}
+}
+
+void LibretroSession::_receive_audio(int16_t p_left, int16_t p_right) {
+	std::lock_guard<std::mutex> lock(audio_mutex);
+	audio_ring.push_back(p_left);
+	audio_ring.push_back(p_right);
+	trim_audio_ring();
 }
 
 void LibretroSession::_receive_audio_batch(const int16_t *p_data, size_t p_frames) {
@@ -2315,10 +2357,7 @@ void LibretroSession::_receive_audio_batch(const int16_t *p_data, size_t p_frame
 		}
 		std::lock_guard<std::mutex> lock(audio_mutex);
 		audio_ring.insert(audio_ring.end(), p_data, p_data + p_frames * 2);
-		if (audio_ring.size() > AUDIO_RING_MAX_SAMPLES) {
-			audio_ring.erase(audio_ring.begin(),
-					audio_ring.begin() + (audio_ring.size() - AUDIO_RING_MAX_SAMPLES));
-		}
+		trim_audio_ring();
 	}
 }
 
@@ -2350,7 +2389,7 @@ int16_t LibretroSession::_read_input(unsigned p_port, unsigned p_device, unsigne
 			case RETRO_DEVICE_ID_POINTER_X: return port_pointer[p_port][0];
 			case RETRO_DEVICE_ID_POINTER_Y: return port_pointer[p_port][1];
 			case RETRO_DEVICE_ID_POINTER_PRESSED: return port_pointer_pressed[p_port] ? 1 : 0;
-			case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
+			case RETRO_DEVICE_ID_POINTER_COUNT: return port_pointer_pressed[p_port] ? 1 : 0;
 			default: return 0;
 		}
 	}

@@ -66,7 +66,7 @@ class LibretroSession : public RefCounted {
 	static constexpr uint64_t ROM_DATA_CAP = godot_libretro_host::MAX_CONTENT_BYTES;
 	// A save state larger than this is never captured nor handed to a core.
 	static constexpr uint64_t SAVE_STATE_CAP = 1024 * 1024 * 1024;
-	retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+	std::atomic<retro_pixel_format> pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 	RetroApiVersion api_version = nullptr;
 	RetroSetEnvironment set_environment = nullptr;
 	RetroSetVideoRefresh set_video_refresh = nullptr;
@@ -183,8 +183,17 @@ class LibretroSession : public RefCounted {
 	// Both libretro interfaces carry the same tray entries, so both fold into the
 	// same set of pointers; the extended one only adds entries this frontend does
 	// not offer (initial image, image path, image label) and they are dropped.
-	static DiskControl fold_disk_control(const retro_disk_control_callback &p_callback);
-	static DiskControl fold_disk_control(const retro_disk_control_ext_callback &p_callback);
+	template <typename T>
+	static DiskControl fold_disk_control(const T &p_callback) {
+		DiskControl control;
+		control.set_eject_state = p_callback.set_eject_state;
+		control.get_eject_state = p_callback.get_eject_state;
+		control.get_image_index = p_callback.get_image_index;
+		control.set_image_index = p_callback.set_image_index;
+		control.get_num_images = p_callback.get_num_images;
+		control.replace_image_index = p_callback.replace_image_index;
+		return control;
+	}
 	DiskControl disk_control;
 	bool disk_control_taken = false;
 	// True while retro_load_game runs, so a registration that arrives from there is
@@ -239,10 +248,11 @@ class LibretroSession : public RefCounted {
 	// Set by set_core_option(), consumed by GET_VARIABLE_UPDATE.
 	std::atomic<bool> core_options_dirty = false;
 	// Quirks the core declared, kept to know how strict a state must be.
-	uint64_t serialization_quirks = 0;
+	std::atomic<uint64_t> serialization_quirks = 0;
 	// A core whose context_destroy never returned: this session (and the
 	// Vulkan device it may still touch) is quarantined and never reused.
 	bool core_context_zombie = false;
+	bool being_destroyed = false;
 	std::future<void> pending_context_destroy;
 	// Tail of the core's log, as formatted by its log interface. The core
 	// logs through a C varargs callback; the lines are kept for inspection
@@ -272,11 +282,11 @@ class LibretroSession : public RefCounted {
 	std::atomic<unsigned> video_width = 0;
 	std::atomic<unsigned> video_height = 0;
 	std::atomic<unsigned> video_frames_received = 0;
-	double frames_per_second = 60.0;
-	double audio_sample_rate = 48000.0;
+	std::atomic<double> frames_per_second = 60.0;
+	std::atomic<double> audio_sample_rate = 48000.0;
 	unsigned frames_since_save = 0;
 
-	// Optional hardware rendering (Vulkan, e.g. ParaLLEl-RDP). Only used
+	// Optional hardware rendering (Vulkan). Only used
 	// when the core requests it; software cores never touch this path.
 	VulkanContext vulkan_context;
 	retro_hw_render_callback hw_render_request = {};
@@ -321,6 +331,7 @@ class LibretroSession : public RefCounted {
 	void _receive_hw_video(unsigned width, unsigned height);
 	void _receive_audio(int16_t left, int16_t right);
 	void _receive_audio_batch(const int16_t *data, size_t frames);
+	void trim_audio_ring();
 	int16_t _read_input(unsigned port, unsigned device, unsigned index, unsigned id) const;
 	// Closes the tray after a swap without replacing the reason it failed.
 	void close_disk_tray();
