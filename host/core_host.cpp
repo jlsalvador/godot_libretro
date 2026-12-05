@@ -31,7 +31,9 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <libretro.h>
@@ -87,17 +89,13 @@ void log_line(const char *format, ...) {
 // A crashing core kills only this helper, so the helper must say where it
 // died: SIGSEGV inside a core leaves nothing else behind.
 void crash_signal(int sig) {
+	// Async-signal-safe only: no fprintf, no dladdr, no allocation.
+	// backtrace_symbols_fd writes directly without allocating symbols.
 	void *frames[64];
 	const int count = backtrace(frames, 64);
-	log_line("fatal signal %d; backtrace (%d frames):", sig, count);
-	for (int index = 0; index < count; index++) {
-		Dl_info info = {};
-		const char *name = "?";
-		if (dladdr(frames[index], &info) != 0 && info.dli_sname != nullptr) {
-			name = info.dli_sname;
-		}
-		log_line("  #%d %p %s", index, frames[index], name);
-	}
+	const char prefix[] = "godot_libretro: fatal signal; backtrace follows\n";
+	(void)write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
+	backtrace_symbols_fd(frames, count, STDERR_FILENO);
 	signal(sig, SIG_DFL);
 	raise(sig);
 }
@@ -173,7 +171,7 @@ struct Host {
 	uint32_t frame_id = 0;
 
 	std::mutex audio_mutex;
-	std::vector<int16_t> audio;
+	std::deque<int16_t> audio;
 	double audio_sample_rate = 48000.0;
 
 	std::mutex input_mutex;
@@ -244,6 +242,9 @@ struct Host {
 	std::mutex options_mutex;
 	std::map<std::string, std::string> option_defaults;
 	std::map<std::string, std::string> option_values;
+	// Stable storage for the last GET_VARIABLE answer: the returned pointer
+	// must outlive the options lock, and a later rehash must not move it.
+	std::string last_variable;
 	struct OptionValue {
 		std::string value;
 		std::string label;
@@ -485,12 +486,14 @@ struct Host {
 				std::lock_guard<std::mutex> lock(options_mutex);
 				const auto value = option_values.find(variable->key);
 				if (value != option_values.end()) {
-					variable->value = value->second.c_str();
+					last_variable = value->second;
+					variable->value = last_variable.c_str();
 					return true;
 				}
 				const auto fallback = option_defaults.find(variable->key);
 				if (fallback != option_defaults.end()) {
-					variable->value = fallback->second.c_str();
+					last_variable = fallback->second;
+					variable->value = last_variable.c_str();
 					return true;
 				}
 				variable->value = nullptr;
@@ -836,6 +839,10 @@ struct Host {
 		if (!data || width == 0 || height == 0) {
 			return;
 		}
+		const size_t bpp = (pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) ? 4 : 2;
+		if (pitch < static_cast<size_t>(width) * bpp) {
+			return;
+		}
 		video_width = width;
 		video_height = height;
 		video_rgba.resize(static_cast<size_t>(width) * height * 4);
@@ -913,7 +920,7 @@ struct Host {
 				case RETRO_DEVICE_ID_POINTER_X: return pointer[port][0];
 				case RETRO_DEVICE_ID_POINTER_Y: return pointer[port][1];
 				case RETRO_DEVICE_ID_POINTER_PRESSED: return pointer_pressed[port] ? 1 : 0;
-				case RETRO_DEVICE_ID_POINTER_COUNT: return 1;
+				case RETRO_DEVICE_ID_POINTER_COUNT: return pointer_pressed[port] ? 1 : 0;
 				default: return 0;
 			}
 		}
@@ -1054,7 +1061,7 @@ struct Host {
 		// Bounded: a core that keeps a pointer from many disc changes back is
 		// beyond the interface's contract, and an unbounded list would grow on
 		// every rejected attempt.
-		constexpr size_t RETIRED_IMAGES_MAX = 4;
+		constexpr size_t RETIRED_IMAGES_MAX = 1;
 		while (retired_disk_images.size() + 1 > RETIRED_IMAGES_MAX) {
 			retired_disk_images.erase(retired_disk_images.begin());
 		}
@@ -1132,7 +1139,12 @@ struct Host {
 			log_line("invalid socket descriptor %d", fd);
 			return false;
 		}
-		client_fd = fd;
+	client_fd = fd;
+	// Bound the header/payload reads below: a peer that dies mid-message
+	// must fail the request instead of hanging the host thread, which would
+	// never poll quit_requested again.
+	const timeval read_timeout = { 2, 0 };
+	setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout));
 		return true;
 	}
 
@@ -1189,6 +1201,9 @@ struct Host {
 			option_defaults.clear();
 			option_definitions.clear();
 			option_categories.clear();
+			for (auto &devices : port_devices) {
+				devices.clear();
+			}
 		}
 		if (core_handle) {
 			dlclose(core_handle);
@@ -1386,7 +1401,9 @@ struct Host {
 		}
 		FILE *file = fopen(save_ram_path.c_str(), "wb");
 		if (file) {
-			fwrite(memory, 1, size, file);
+			if (fwrite(memory, 1, size, file) != size) {
+				log_line("could not write save RAM to %s", save_ram_path.c_str());
+			}
 			fclose(file);
 		}
 	}
@@ -1422,6 +1439,9 @@ struct Host {
 	// ---- protocol ------------------------------------------------------
 
 	bool handle_command(const Message &message) {
+		if (message.size > MAX_MESSAGE_SIZE) {
+			return false;
+		}
 		std::vector<uint8_t> payload(message.size);
 		if (message.size > 0 && !read_all(client_fd, payload.data(), payload.size())) {
 			return false;
@@ -1576,7 +1596,8 @@ struct Host {
 					std::vector<int16_t> samples;
 					{
 						std::lock_guard<std::mutex> lock(audio_mutex);
-						samples.swap(audio);
+						samples.assign(audio.begin(), audio.end());
+						audio.clear();
 					}
 					return reply(CMD_GET_AUDIO, STATUS_OK, samples.data(), static_cast<uint32_t>(samples.size() * sizeof(int16_t)));
 				}
@@ -1668,8 +1689,8 @@ struct Host {
 						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
 					}
 					const size_t size = serialize_size();
-					if (size == 0) {
-						const std::string error = "the core reported an empty save state";
+					if (size == 0 || size > MAX_MESSAGE_SIZE) {
+						const std::string error = "the core reported an unusable save state size";
 						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
 					}
 					std::vector<uint8_t> state(size);
@@ -1690,7 +1711,7 @@ struct Host {
 						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
 					}
 					// Do not re-plug the pads here: a core that updates its
-					// input inside the state load (Dolphin) deadlocks when the
+					// input inside the state load deadlocks when the
 					// frontend asks it from the same call. The caller plugs
 					// them again as separate commands.
 					return { STATUS_OK, {} };
@@ -1703,7 +1724,11 @@ struct Host {
 					}
 					PortDevice request = {};
 					memcpy(&request, p_payload.data(), sizeof(request));
-					if (request.port < 4) {
+					if (request.port >= 4) {
+						const std::string error = "malformed port device";
+						return { STATUS_ERROR, std::vector<uint8_t>(error.begin(), error.end()) };
+					}
+					{
 						std::lock_guard<std::mutex> lock(input_mutex);
 						port_wiring[request.port] = request.device;
 					}
@@ -1893,9 +1918,18 @@ struct Host {
 // from an anonymous RAM file inherits its own image descriptor and whatever the
 // game left open. Keep the streams and the socket; drop the rest.
 static void close_inherited_fds(int client_fd) {
-	const int keep_from = client_fd > 2 ? client_fd + 1 : 3;
-	for (int fd = keep_from; fd < 1024; fd++) {
-		close(fd);
+	// Keep the standard streams and the socket; drop the rest. Iterate the
+	// open descriptors instead of a hardcoded range so a high socket or a
+	// low image descriptor is never missed or leaked.
+	long open_max = sysconf(_SC_OPEN_MAX);
+	if (open_max < 0 || open_max > 65536) {
+		open_max = 1024;
+	}
+	for (long fd = 3; fd < open_max; fd++) {
+		if (static_cast<int>(fd) == client_fd) {
+			continue;
+		}
+		close(static_cast<int>(fd));
 	}
 }
 
@@ -1931,8 +1965,12 @@ int main(int argc, char **argv) {
 	if (host.save_directory.empty()) {
 		host.save_directory = ".";
 	}
-	mkdir(host.system_directory.c_str(), 0755);
-	mkdir(host.save_directory.c_str(), 0755);
+	if (mkdir(host.system_directory.c_str(), 0755) != 0 && errno != EEXIST) {
+		log_line("could not create system directory %s", host.system_directory.c_str());
+	}
+	if (mkdir(host.save_directory.c_str(), 0755) != 0 && errno != EEXIST) {
+		log_line("could not create save directory %s", host.save_directory.c_str());
+	}
 	g_host = &host;
 	// The game owns the other end: a write after it exits must fail the call,
 	// not kill the host before it can release the core.
