@@ -71,7 +71,7 @@ func _run_test() -> void:
 	# The Vulkan device must be built after retro_load_game returned. The dummy
 	# logs when its load returns, when the device factory is called and when
 	# context_reset runs, so their order pins the frontend's decision: a core
-	# that probes its own backend during the load (dolphin creates a temporary
+	# that probes its own backend during the load (it creates a temporary
 	# instance and unloads its Vulkan table) would otherwise reach
 	# context_reset with null entry points.
 	var lines: PackedStringArray = session.get_core_log_lines()
@@ -99,13 +99,13 @@ func _run_test() -> void:
 	if _line_with_ending(trace, "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE ", " -> true") < 0:
 		failures.append("dummy hw render: the negotiation interface was not traced as accepted")
 
-	# Libretro's default port device is a standard gamepad, and a core such as
-	# dolphin leaves the port disconnected until the frontend announces it.
+	# Libretro's default port device is a standard gamepad, and some cores
+	# leave the port disconnected until the frontend announces it.
 	for port in range(4):
 		if _line_index(lines, "dummy: port %d device 1" % port) < 0:
 			failures.append("dummy input: the frontend did not set the default gamepad on port %d" % port)
 
-	# A core can call the frontend from a thread it created (dolphin pushes
+	# A core can call the frontend from a thread it created (it pushes
 	# its audio and its log there). The thread-local session is unset on that
 	# thread, so the frontend has to attribute the call to the session whose
 	# core made it, or the audio and the log are dropped.
