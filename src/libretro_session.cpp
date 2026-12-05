@@ -26,6 +26,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <map>
+#include <random>
 #if defined(__linux__)
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -405,11 +406,16 @@ void *LibretroSession::_acquire_core_copy(const std::string &p_path, std::string
 			}
 		}
 	}
-	static std::atomic<unsigned> load_counter{0};
-	char suffix[96];
-	std::snprintf(suffix, sizeof(suffix), ".roomvr-load-%llu-%u",
-			static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()),
-			load_counter.fetch_add(1));
+	// Random per copy: two processes starting on the same clock tick must
+	// not pick the same name, which a wall clock plus a per-process counter
+	// cannot promise.
+	char suffix[48];
+	{
+		std::random_device random;
+		const uint64_t tag = (static_cast<uint64_t>(random()) << 32) | random();
+		std::snprintf(suffix, sizeof(suffix), ".roomvr-load-%016llx",
+				static_cast<unsigned long long>(tag));
+	}
 	const std::string copy_path = p_path + suffix;
 	std::error_code copy_error;
 	std::filesystem::copy_file(p_path, copy_path,
