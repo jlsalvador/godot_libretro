@@ -21,7 +21,6 @@ func _fail(message: String) -> void:
 
 func _run_test() -> void:
 	var client := CoreHostClient.new()
-	client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	var system_directory := ProjectSettings.globalize_path("res://build/host_system")
 	var save_directory := ProjectSettings.globalize_path("res://build/host_save")
 	DirAccess.make_dir_recursive_absolute(system_directory)
@@ -215,7 +214,6 @@ func _run_test() -> void:
 	# Asynchronous start: begin_load returns at once and the host reports by
 	# signal, so the game never waits for fork, dlopen or the core's init.
 	var async_client := CoreHostClient.new()
-	async_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	async_client.set_system_directory(system_directory)
 	async_client.set_save_directory(save_directory)
 	var finished: Array = []
@@ -247,7 +245,6 @@ func _run_test() -> void:
 
 	# A failed asynchronous load reports it instead of throwing.
 	var failed_client := CoreHostClient.new()
-	failed_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	failed_client.set_system_directory(system_directory)
 	failed_client.set_save_directory(save_directory)
 	var failed_results: Array = []
@@ -268,7 +265,6 @@ func _run_test() -> void:
 
 	# Stopping while a load runs returns promptly and leaves nothing behind.
 	var cancel_client := CoreHostClient.new()
-	cancel_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	cancel_client.set_system_directory(system_directory)
 	cancel_client.set_save_directory(save_directory)
 	if not cancel_client.begin_load(core_path):
@@ -288,7 +284,6 @@ func _run_test() -> void:
 	# its retro_init and only the classic interface is installed.
 	OS.set_environment("DUMMY_DISK_INTERFACE", "plain")
 	var plain_client := CoreHostClient.new()
-	plain_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	plain_client.set_system_directory(system_directory)
 	plain_client.set_save_directory(save_directory)
 	if not plain_client.load_core(core_path):
@@ -316,7 +311,6 @@ func _run_test() -> void:
 	# on a disc swap too: the host fills the same game info it fills on load.
 	OS.set_environment("DUMMY_NEED_FULLPATH", "0")
 	var memory_client := CoreHostClient.new()
-	memory_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	memory_client.set_system_directory(system_directory)
 	memory_client.set_save_directory(save_directory)
 	if not memory_client.load_core(core_path):
@@ -354,7 +348,6 @@ func _run_test() -> void:
 	# missing tray, not an empty one, and refuse every tray command.
 	OS.set_environment("DUMMY_DISK_INTERFACE", "none")
 	var trayless_client := CoreHostClient.new()
-	trayless_client.set_host_path(ProjectSettings.globalize_path("res://build/core-host/%s/godot_libretro" % Engine.get_architecture_name()))
 	trayless_client.set_system_directory(system_directory)
 	trayless_client.set_save_directory(save_directory)
 	if not trayless_client.load_core(core_path):
@@ -376,21 +369,6 @@ func _run_test() -> void:
 		_fail("the refusal should say why, got: " + trayless_client.get_last_error())
 		return
 	trayless_client.stop()
-
-	# A host from another build answers the handshake with another protocol
-	# version: the client refuses it by name instead of failing later on an
-	# unknown command, which is what a stale binary next to the game would do.
-	var stale_client := CoreHostClient.new()
-	stale_client.set_host_path(ProjectSettings.globalize_path("res://build/fake-host/fake_host"))
-	stale_client.set_system_directory(system_directory)
-	stale_client.set_save_directory(save_directory)
-	if stale_client.load_core(core_path):
-		_fail("a host speaking another protocol version must be refused")
-		return
-	if not stale_client.get_last_error().contains("protocol version"):
-		_fail("the refusal should name the protocol version, got: " + stale_client.get_last_error())
-		return
-	stale_client.stop()
 
 	print("Core host client passed: %d frames, %d audio frames, begin_load %d us." % [frames, audio_frames, begin_us])
 	quit(0)

@@ -21,8 +21,6 @@
 #endif
 
 #include <godot_cpp/classes/dir_access.hpp>
-#include <godot_cpp/classes/engine.hpp>
-#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -37,14 +35,13 @@ namespace {
 // creates before spawning: no path, no bind, no listen, no connect to poll.
 constexpr int HOST_FD = 3;
 
-#if defined(GODOT_LIBRETRO_HOST_BLOB)
 extern "C" {
 // The frontend the extension carries, linked as read-only data by SConstruct.
 extern const unsigned char godot_libretro_host_blob_start[];
 extern const unsigned char godot_libretro_host_blob_end[];
 }
 
-// The embedded frontend. Empty when the extension was built without one.
+// The embedded frontend: the image SConstruct linked into this library.
 struct HostImage {
 	const unsigned char *data = nullptr;
 	size_t size = 0;
@@ -54,9 +51,6 @@ HostImage embedded_host_image() {
 	HostImage image;
 	image.data = godot_libretro_host_blob_start;
 	image.size = static_cast<size_t>(godot_libretro_host_blob_end - godot_libretro_host_blob_start);
-	if (image.size == 0) {
-		image.data = nullptr;
-	}
 	return image;
 }
 
@@ -80,7 +74,7 @@ bool write_image(int p_fd, const HostImage &p_image) {
 // skips it, which is how the tests cover the file path below.
 std::string host_image_in_memory(const HostImage &p_image, int &r_fd) {
 #if defined(__linux__) && defined(SYS_memfd_create)
-	if (p_image.data == nullptr || OS::get_singleton()->has_environment("GODOT_LIBRETRO_HOST_FILE")) {
+	if (OS::get_singleton()->has_environment("GODOT_LIBRETRO_HOST_FILE")) {
 		return std::string();
 	}
 	// Not MFD_CLOEXEC: the kernel resolves /proc/self/fd/N while executing the
@@ -109,9 +103,6 @@ std::string host_image_in_memory(const HostImage &p_image, int &r_fd) {
 // sandbox that refuses to execute an anonymous file. The caller removes it as
 // soon as the host runs: the image is mapped by then.
 std::string host_image_in_file(const HostImage &p_image) {
-	if (p_image.data == nullptr) {
-		return std::string();
-	}
 	static std::atomic<unsigned> counter{0};
 	const String directory = String(OS::get_singleton()->get_user_data_dir()).path_join("host");
 	DirAccess::make_dir_recursive_absolute(directory);
@@ -139,28 +130,6 @@ std::string host_image_in_file(const HostImage &p_image) {
 	close(fd);
 	return std::string(path);
 }
-#else
-// A build without the embedded frontend: the client starts the host from a file.
-struct HostImage {
-	const unsigned char *data = nullptr;
-	size_t size = 0;
-};
-
-HostImage embedded_host_image() {
-	return HostImage();
-}
-
-std::string host_image_in_memory(const HostImage &p_image, int &r_fd) {
-	(void)p_image;
-	(void)r_fd;
-	return std::string();
-}
-
-std::string host_image_in_file(const HostImage &p_image) {
-	(void)p_image;
-	return std::string();
-}
-#endif
 }
 
 CoreHostClient::~CoreHostClient() {
@@ -168,7 +137,6 @@ CoreHostClient::~CoreHostClient() {
 }
 
 void CoreHostClient::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("set_host_path", "path"), &CoreHostClient::set_host_path);
 	ClassDB::bind_method(D_METHOD("set_system_directory", "path"), &CoreHostClient::set_system_directory);
 	ClassDB::bind_method(D_METHOD("set_save_directory", "path"), &CoreHostClient::set_save_directory);
 	ClassDB::bind_method(D_METHOD("begin_load", "path"), &CoreHostClient::begin_load);
@@ -221,10 +189,6 @@ void CoreHostClient::_bind_methods() {
 	BIND_CONSTANT(LOAD_FAILED);
 }
 
-void CoreHostClient::set_host_path(const String &p_path) {
-	host_path = p_path.utf8().get_data();
-}
-
 void CoreHostClient::set_system_directory(const String &p_path) {
 	system_directory = p_path.utf8().get_data();
 }
@@ -236,31 +200,6 @@ void CoreHostClient::set_save_directory(const String &p_path) {
 void CoreHostClient::set_error(const std::string &p_error) {
 	std::lock_guard<std::mutex> error_lock(error_mutex);
 	last_error = p_error;
-}
-
-bool CoreHostClient::resolve_host_path() {
-	if (!host_path.empty()) {
-		return true;
-	}
-	// Where a build without the embedded frontend finds one: a host the
-	// caller placed beside the executable, or the copy the addon tree holds.
-	const String beside = String(OS::get_singleton()->get_executable_path().get_base_dir()).path_join("godot_libretro");
-	if (FileAccess::file_exists(beside)) {
-		host_path = beside.utf8().get_data();
-	} else if (OS::get_singleton()->has_feature("editor")) {
-		const String addon = ProjectSettings::get_singleton()->globalize_path(
-				String("res://addons/godot_libretro/.bin/linux/")
-						.path_join(Engine::get_singleton()->get_architecture_name())
-						.path_join("godot_libretro"));
-		if (FileAccess::file_exists(addon)) {
-			host_path = addon.utf8().get_data();
-		}
-	}
-	if (host_path.empty()) {
-		set_error("host path is empty");
-		return false;
-	}
-	return true;
 }
 
 bool CoreHostClient::spawn_host() {
@@ -297,9 +236,8 @@ bool CoreHostClient::spawn_host() {
 		const_cast<char *>("--log-file"), const_cast<char *>(log_utf8.get_data()),
 		nullptr,
 	};
-	// Every way of starting the same frontend, in order: the file the caller
-	// named, the image this extension carries (from an anonymous RAM file, then
-	// written out for a kernel that refuses those), and the file lookups.
+	// Two ways of starting the image this extension carries: from an anonymous
+	// RAM file, then written out for a kernel that refuses to execute those.
 	pid_t pid = -1;
 	int error = ENOENT;
 	auto spawn_from = [&](const std::string &p_image_path) {
@@ -310,24 +248,15 @@ bool CoreHostClient::spawn_host() {
 	bool started = false;
 	int image_fd = -1;
 	std::string image_file;
-	if (!host_path.empty()) {
-		started = spawn_from(host_path);
-	} else {
-		const HostImage image = embedded_host_image();
-		if (image.data != nullptr) {
-			const std::string in_memory = host_image_in_memory(image, image_fd);
-			if (!in_memory.empty()) {
-				started = spawn_from(in_memory);
-			}
-			if (!started) {
-				image_file = host_image_in_file(image);
-				if (!image_file.empty()) {
-					started = spawn_from(image_file);
-				}
-			}
-		}
-		if (!started) {
-			started = resolve_host_path() && spawn_from(host_path);
+	const HostImage image = embedded_host_image();
+	const std::string in_memory = host_image_in_memory(image, image_fd);
+	if (!in_memory.empty()) {
+		started = spawn_from(in_memory);
+	}
+	if (!started) {
+		image_file = host_image_in_file(image);
+		if (!image_file.empty()) {
+			started = spawn_from(image_file);
 		}
 	}
 	posix_spawn_file_actions_destroy(&actions);
@@ -343,7 +272,11 @@ bool CoreHostClient::spawn_host() {
 	if (!started) {
 		close(fds[0]);
 		close(fds[1]);
-		set_error("could not spawn the core host: " + std::string(strerror(error)));
+		// No image reached an executable path, so this is a failure to write
+		// it, not a spawn that went wrong.
+		set_error(image_file.empty() && in_memory.empty()
+				? "could not write the core host image"
+				: "could not spawn the core host: " + std::string(strerror(error)));
 		return false;
 	}
 	close(fds[1]);
@@ -560,27 +493,12 @@ bool CoreHostClient::wait_for_load() {
 bool CoreHostClient::load_core_on_host(const std::string &p_path) {
 	int32_t status = 0;
 	std::vector<uint8_t> body;
+	// The first message: a reply means the child is running the image this
+	// extension carries and speaks the framing it expects.
 	if (!request(CMD_HELLO, nullptr, 0, status, body) || status != STATUS_OK) {
 		if (!has_error()) {
-			set_error("the core host rejected the protocol");
+			set_error("the core host rejected the handshake");
 		}
-		return false;
-	}
-	// A host binary from another build (set_host_path points at a file outside
-	// the extension) speaks whatever version it was built with: refuse it here
-	// instead of letting an unknown command fail much later.
-	uint32_t host_version = 0;
-	if (body.size() == sizeof(host_version)) {
-		memcpy(&host_version, body.data(), sizeof(host_version));
-	}
-	if (host_version != PROTOCOL_VERSION) {
-		set_error("The core host speaks protocol version " + std::to_string(host_version)
-				+ ", this extension needs " + std::to_string(PROTOCOL_VERSION) + ".");
-		// Nothing else will be sent to it: drop the connection and the child so a
-		// retry starts clean instead of overwriting a live descriptor.
-		close_socket();
-		kill_host();
-		connected = false;
 		return false;
 	}
 	if (!request(CMD_LOAD_CORE, p_path.data(), static_cast<uint32_t>(p_path.size()), status, body) || status != STATUS_OK) {

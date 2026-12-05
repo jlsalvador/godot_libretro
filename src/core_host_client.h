@@ -25,8 +25,7 @@ namespace godot {
 // The helper is the frontend this extension library carries: spawn_host() runs
 // it from an anonymous RAM file, so a game ships no second binary. A kernel
 // that refuses those gets the same image from a short-lived file in the user
-// data directory, removed as soon as the host is running. set_host_path() still
-// names a host file, which is what a hand-built tree or a tool uses.
+// data directory, removed as soon as the host is running.
 //
 // Loading never runs on the caller's thread: begin_load()/begin_load_game()
 // hand the work to a worker and return at once, and `load_finished` is
@@ -49,7 +48,6 @@ public:
 	CoreHostClient() = default;
 	~CoreHostClient();
 
-	void set_host_path(const String &p_path);
 	void set_system_directory(const String &p_path);
 	void set_save_directory(const String &p_path);
 
@@ -147,7 +145,6 @@ private:
 	void kill_host();
 	void close_socket();
 	void set_error(const std::string &p_error);
-	bool resolve_host_path();
 
 	void start_worker(LoadState p_state, const std::string &p_path);
 	void run_load(LoadState p_state, std::string p_path);
@@ -189,7 +186,6 @@ private:
 	// Reading the last error must never wait for the socket: a HUD can ask for it
 	// every frame while another thread saves state or swaps a disc.
 	mutable std::mutex error_mutex;
-	std::string host_path;
 	std::string system_directory = ".";
 	std::string save_directory = ".";
 	int socket_fd = -1;

@@ -4,13 +4,12 @@
 
 #include "input_flags.h"
 
-// Wire format shared by the core host and its clients. Fixed little-endian
-// structs; variable payloads follow the header and are length-prefixed.
+// Wire format shared by the core host and the client that spawns it: fixed
+// little-endian structs; variable payloads follow the header and are
+// length-prefixed. Both ends always come from the same build, the host
+// travelling inside the extension library, so the format carries no version:
+// changing a command or a payload needs no negotiation, only rebuilding both.
 namespace godot_libretro_host {
-
-// Bumped whenever a command or payload changes: the client checks the host's
-// answer at handshake and refuses a binary that speaks another version.
-constexpr uint32_t PROTOCOL_VERSION = 3;
 
 // Largest single message both sides accept. A save state can be large: one
 // from a disc-based core measured 116 MB, so 64 MB was too small and the

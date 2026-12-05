@@ -9,7 +9,6 @@
 #   build/host-blob/<arch>.S                                          that frontend, as extension data
 #   build/dummy/<arch>/dummy_libretro.so                              test core
 #   build/probe-host/libretro_probe, build/roms/sample.dmy           test bits
-#   build/fake-host/fake_host                                        a host that speaks another version
 #   dist/*.zip                                                        packages
 #
 # The extension rule always runs its (incremental) inner build, but only
@@ -142,7 +141,6 @@ BOOTLIN_VULKAN := $(BOOTLIN_ROOT)/vulkan-include
 LIBRETRO_H := third_party/libretro-common/include/libretro.h
 
 HOST_PROBE := build/probe-host/libretro_probe
-FAKE_HOST := build/fake-host/fake_host
 DUMMY := build/dummy/$(HOST_ARCH)/dummy_libretro.so
 PROBE_ROM := build/roms/sample.dmy
 HOST_EXT_DEBUG := build/godot_libretro/$(HOST_ARCH)/debug/libgodot_libretro.so
@@ -267,12 +265,6 @@ $(HOST_PROBE): tests/libretro_probe.c $(LIBRETRO_H)
 	@mkdir -p $(@D)
 	cc -O2 -Wall -Wextra -I third_party/libretro-common/include $< -ldl -o $@
 
-# A core host that answers the handshake with another protocol version: the
-# one failure a real binary cannot reproduce on demand.
-$(FAKE_HOST): tests/fake_host.cpp src/core_host_protocol.h src/input_flags.h $(LIBRETRO_H)
-	@mkdir -p $(@D)
-	c++ -O2 -Wall -Wextra -std=c++17 -I . -I third_party/libretro-common/include $< -o $@
-
 # The placeholder ROM: the dummy reads game.path and accepts any non-empty
 # file, so the tests need no real ROM content.
 $(PROBE_ROM): FORCE
@@ -303,9 +295,6 @@ define godot_recipe
 	cp $(HOST_EXT_DEBUG) $(GODOT_PROJECT)/addons/godot_libretro/.bin/linux/template_debug/$(HOST_ARCH)/ || exit 1; \
 	printf 'dummy rom' > $(GODOT_PROJECT)/roms/sample.dmy || exit 1; \
 	cp $(DUMMY) $(GODOT_PROJECT)/build/libretro/$(HOST_ARCH)/ || exit 1; \
-	mkdir -p $(GODOT_PROJECT)/build/core-host/$(HOST_ARCH) $(GODOT_PROJECT)/build/fake-host || exit 1; \
-	cp $(CORE_HOST) $(GODOT_PROJECT)/build/core-host/$(HOST_ARCH)/ || exit 1; \
-	cp $(FAKE_HOST) $(GODOT_PROJECT)/build/fake-host/ || exit 1; \
 	printf 'res://addons/godot_libretro/godot_libretro.gdextension\n' > $(GODOT_PROJECT)/.godot/extension_list.cfg || exit 1; \
 	for t in $(GODOT_PROJECT)/tests/test_*.gd; do \
 		echo "== $$t"; \
@@ -313,7 +302,7 @@ define godot_recipe
 	done ) 9>build/godot-project.lock
 endef
 
-test-godot: $(HOST_EXT_DEBUG) $(CORE_HOST) $(FAKE_HOST) $(DUMMY) $(PROBE_ROM) ## Run the headless Godot tests (extension + dummy core).
+test-godot: $(HOST_EXT_DEBUG) $(DUMMY) $(PROBE_ROM) ## Run the headless Godot tests (extension + dummy core).
 	$(godot_recipe)
 
 ##@ Release

@@ -1,8 +1,8 @@
 extends SceneTree
 
-## The extension carries the core host: with no host path set, the client runs it
-## from an anonymous RAM file, and from a short-lived file in the user data
-## directory when that is refused. Either way a game ships no second binary.
+## The extension carries the core host: the client runs it from an anonymous RAM
+## file, and from a short-lived file in the user data directory when that is
+## refused. Either way a game ships no second binary.
 
 func _initialize() -> void:
 	call_deferred("_run_test")
@@ -32,12 +32,12 @@ func _run(host_file: bool) -> bool:
 	var core_path := ProjectSettings.globalize_path("res://build/libretro/%s/dummy_libretro.so" % Engine.get_architecture_name())
 	var rom_path := ProjectSettings.globalize_path("res://roms/sample.dmy")
 
-	# No set_host_path(): the only source left is the image inside the library.
+	# The image inside the library is the only host there is.
 	var client := CoreHostClient.new()
 	client.set_system_directory(system_directory)
 	client.set_save_directory(save_directory)
 	if not client.load_core(core_path):
-		_fail("the embedded host should start without a host path: " + client.get_last_error())
+		_fail("the embedded host should start on its own: " + client.get_last_error())
 		return false
 	if client.get_core_name().is_empty():
 		_fail("the embedded host reported no core name.")

@@ -1365,11 +1365,10 @@ struct Host {
 			return false;
 		}
 		switch (message.command) {
+			// The client's first message: a plain answer, since both ends are
+			// built together and there is no format to negotiate.
 			case CMD_HELLO:
-				{
-					const uint32_t version = PROTOCOL_VERSION;
-					return reply(CMD_HELLO, STATUS_OK, &version, sizeof(version));
-				}
+				return reply(CMD_HELLO, STATUS_OK, nullptr, 0);
 			case CMD_SET_OPTION:
 				{
 					const std::string joined(reinterpret_cast<char *>(payload.data()), payload.size());

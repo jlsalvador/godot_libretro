@@ -36,10 +36,9 @@ licenses stay inside their own binaries.
   `make clean` leaves this cache alone.
 - `third_party/`: pinned submodules (godot-cpp, libretro-common).
 - `tests/`: the C callback probe (`make test-probe`), the minimal dummy core
-  under `tests/dummy/` that stands in for a real core, a core host that speaks
-  another protocol version under `tests/fake_host.cpp` so the handshake
-  refusal is covered, and a minimal Godot project under `tests/godot/` that
-  loads the dummy through the extension (`make test-godot`).
+  under `tests/dummy/` that stands in for a real core, and a minimal Godot
+  project under `tests/godot/` that loads the dummy through the extension
+  (`make test-godot`).
 
 ## Building
 
@@ -86,11 +85,11 @@ second binary and nothing is copied next to the player.
 
 A kernel or a sandbox that refuses to execute an anonymous file gets the same
 image written to the user data directory instead, and the file is removed as
-soon as the host is running. Should even that fail, the client falls back to a
-host file: one named with `set_host_path()`, one placed beside the executable,
-or the copy in `res://addons/godot_libretro/.bin/linux/<arch>/`.
-`GODOT_LIBRETRO_HOST_FILE=1` skips the anonymous file and exercises that path,
-which is what the harness does.
+soon as the host is running. Those two are the only ways the host starts: it
+always comes from the image the extension carries, so there is no host file to
+place, name or keep in step.
+`GODOT_LIBRETRO_HOST_FILE=1` skips the anonymous file and exercises the written
+one, which is what the harness does.
 
 Starting is asynchronous: `begin_load(core)` and `begin_load_game(rom)`
 return at once and `load_finished(ok)` is emitted on the main thread when
