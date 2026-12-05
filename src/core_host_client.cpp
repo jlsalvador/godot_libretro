@@ -319,6 +319,9 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 			// MSG_NOSIGNAL: a host that died (a core crash) must fail the
 			// request, never kill the game with SIGPIPE.
 			const ssize_t written = ::send(socket_fd, bytes, size, MSG_NOSIGNAL);
+			if (written < 0 && errno == EINTR) {
+				continue;
+			}
 			if (written <= 0) {
 				return false;
 			}
@@ -361,6 +364,9 @@ bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_
 		auto *bytes = static_cast<uint8_t *>(data);
 		while (size > 0) {
 			const ssize_t got = ::read(socket_fd, bytes, size);
+			if (got < 0 && errno == EINTR) {
+				continue;
+			}
 			if (got <= 0) {
 				return false;
 			}
@@ -374,6 +380,12 @@ bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_
 		if (!has_error()) {
 			set_error("the core host did not answer");
 		}
+		connected = false;
+		set_short_io_timeout();
+		return false;
+	}
+	if (reply.size > MAX_MESSAGE_SIZE) {
+		set_error("the core host reply is too large");
 		connected = false;
 		set_short_io_timeout();
 		return false;
@@ -525,7 +537,9 @@ bool CoreHostClient::load_core_on_host(const std::string &p_path) {
 	core_extensions = fields[2];
 	for (const auto &option : pending_options) {
 		const std::string payload = option.first + '\0' + option.second;
-		request(CMD_SET_OPTION, payload.data(), static_cast<uint32_t>(payload.size()), status, body);
+		if (!request(CMD_SET_OPTION, payload.data(), static_cast<uint32_t>(payload.size()), status, body) || status != STATUS_OK) {
+			set_error("could not apply a queued core option");
+		}
 	}
 	pending_options.clear();
 	core_loaded = true;
@@ -583,7 +597,7 @@ bool CoreHostClient::begin_load_game(const String &p_path) {
 	if (worker.joinable()) {
 		join_worker();
 	}
-	if (load_state.load() != LOAD_READY && load_state.load() != LOAD_IDLE) {
+	if (load_state.load() == LOAD_CORE || load_state.load() == LOAD_GAME) {
 		set_error("a load is already running");
 		return false;
 	}
@@ -701,13 +715,16 @@ void CoreHostClient::kill_host() {
 	}
 	kill(child_pid, SIGKILL);
 	int status = 0;
-	for (int attempt = 0; attempt < 20; attempt++) {
+	for (int attempt = 0; attempt < 10; attempt++) {
 		const pid_t result = waitpid(child_pid, &status, WNOHANG);
 		if (result == child_pid || (result < 0 && errno == ECHILD)) {
 			child_pid = -1;
 			return;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		if (result < 0 && errno != EINTR) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
 	waitpid(child_pid, &status, 0);
 	child_pid = -1;
@@ -1074,7 +1091,7 @@ bool CoreHostClient::replace_disk(const String &p_path) {
 }
 
 bool CoreHostClient::set_controller_port_device(int p_port, unsigned p_device) {
-	if (!connected) {
+	if (!connected || p_port < 0 || p_port >= 4) {
 		return false;
 	}
 	const PortDevice request_data = { static_cast<uint32_t>(p_port), static_cast<uint32_t>(p_device) };
