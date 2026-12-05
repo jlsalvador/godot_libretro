@@ -85,8 +85,9 @@ SKIP_GATES := $(filter 1,$(SKIP_VERIFY))
 
 # PREBUILT=1 means the extension libraries already exist, e.g. unpacked CI
 # artifacts, and no rule rebuilds them; the files are used as they are.
-# PREBUILT defaults to SKIP_VERIFY: CI passes both together.
-PREBUILT ?= $(SKIP_VERIFY)
+# It never defaults from SKIP_VERIFY: skipping tests must not silently
+# ship stale binaries.
+PREBUILT ?=
 
 ARCHES := x86_64 arm64
 
@@ -205,7 +206,7 @@ submodules: ## Initialize submodules.
 # architecture and variant; the toolchain of the target architecture is picked
 # by name, so a single line commands one build. CCACHE, when set, wraps the
 # compiler inside SConstruct.
-bootlin_compile = echo '== $(1)/$(2)'; TOOLCHAIN='$(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))' TOOLCHAIN_TRIPLE='$(bootlin_triple_$(1))' VULKAN_INCLUDE='$(ROOTDIR)/$(BOOTLIN_VULKAN)' HOST_BLOB='$(ROOTDIR)/build/host-blob/$(1).S' scons -j$(JOBS) target=template_$(2) arch=$(1) api_version=4.7 debug_symbols=$(call ext_symbols,$(2));
+bootlin_compile = echo '== $(1)/$(2)'; command -v scons >/dev/null || { echo "Missing scons (see the prerequisites in the README)." >&2; exit 1; }; TOOLCHAIN='$(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))' TOOLCHAIN_TRIPLE='$(bootlin_triple_$(1))' VULKAN_INCLUDE='$(ROOTDIR)/$(BOOTLIN_VULKAN)' HOST_BLOB='$(ROOTDIR)/build/host-blob/$(1).S' scons -j$(JOBS) target=template_$(2) arch=$(1) api_version=4.7 debug_symbols=$(call ext_symbols,$(2));
 
 # --- GDExtension: stem is <arch>/<variant>, variant debug or release.
 EXT_LIBS := $(foreach a,$(ARCHES),$(foreach v,debug release,build/godot_libretro/$(a)/$(v)/libgodot_libretro.so))
@@ -313,14 +314,8 @@ release: extension-all ## Build the full release matrix (no packaging).
 
 ##@ Packaging
 
-# A missing zip would only surface after the whole build, so say it up front
-# when the goal is packaging. The recipe checks it again for any other way of
-# asking for the zip.
-ifneq ($(filter package,$(MAKECMDGOALS)),)
-ifeq ($(shell command -v zip),)
-$(error Missing zip (see the prerequisites in the README))
-endif
-endif
+# A missing zip surfaces in the zip recipe below, which checks for it
+# every time the archive is built no matter which goal asked for it.
 
 # A single extension zip holding every architecture and variant in the
 # addons/ layout a Godot project can extract over its root. A zip is removed

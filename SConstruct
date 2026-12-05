@@ -43,7 +43,10 @@ env.Append(LINKFLAGS=["-Wl,--exclude-libs,ALL"])
 # SCons runs every action with $ENV, and an Environment built by hand (here or
 # by godot-cpp, which then only fixes PATH) starts with none of it: a compiler
 # cache would see its built-in defaults instead of CCACHE_DIR and HOME.
-env["ENV"] = dict(os.environ)
+# Only the entries the build needs are passed through, never the whole host
+# environment.
+allowed_env = ["PATH", "HOME", "CCACHE_DIR", "CCACHE_COMPILERCHECK", "CCACHE_BASEDIR", "CCACHE_SLOPPINESS", "TOOLCHAIN", "TOOLCHAIN_TRIPLE", "VULKAN_INCLUDE", "HOST_BLOB", "GODOT_CPP_DIR"]
+env["ENV"] = {key: os.environ[key] for key in allowed_env if key in os.environ}
 
 # An optional compiler cache in front of the tools the build chose, host or
 # toolchain. A toolchain restored from a cache has fresh mtimes, so the caller
@@ -99,7 +102,6 @@ if not host_blob:
 	raise SystemExit("HOST_BLOB is not set: the extension has to carry the core host")
 if not os.path.isfile(host_blob):
 	raise SystemExit("HOST_BLOB is missing: %s" % host_blob)
-env.Append(CPPDEFINES=["GODOT_LIBRETRO_HOST_BLOB"])
 sources.append(host_blob)
 
 library = env.SharedLibrary(
