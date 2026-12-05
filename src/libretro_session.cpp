@@ -1695,7 +1695,12 @@ PackedVector2Array LibretroSession::get_audio_buffer() {
 	return result;
 }
 
-String LibretroSession::get_last_error() const { return String(last_error.c_str()); }
+String LibretroSession::get_last_error() const {
+	// Every writer holds core_mutex; the copy here closes the race with a
+	// load running on another thread.
+	std::lock_guard<std::recursive_mutex> core_lock(core_mutex);
+	return String(last_error.c_str());
+}
 String LibretroSession::get_core_name() const { return String(core_name.c_str()); }
 String LibretroSession::get_core_version() const { return String(core_version.c_str()); }
 String LibretroSession::get_core_extensions() const { return String(core_extensions.c_str()); }

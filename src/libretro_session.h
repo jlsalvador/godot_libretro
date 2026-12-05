@@ -97,6 +97,8 @@ class LibretroSession : public RefCounted {
 	std::string save_directory_override;
 	std::string save_directory_core;
 	std::string save_ram_path;
+	// Guarded by core_mutex: every writer holds it, and the getter takes
+	// it to copy.
 	std::string last_error;
 	std::string core_name;
 	std::string core_version;
