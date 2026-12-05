@@ -6,6 +6,7 @@
 
 namespace godot {
 
+static constexpr uint64_t COPY_FENCE_TIMEOUT_NS = 5000000000ULL;
 VulkanContext::~VulkanContext() {
 	shutdown();
 }
@@ -61,7 +62,9 @@ bool VulkanContext::create_frontend_instance(const retro_hw_render_context_negot
 		if (vkEnumerateInstanceExtensionProperties(nullptr, &available_count, nullptr) == VK_SUCCESS &&
 				available_count > 0) {
 			std::vector<VkExtensionProperties> available(available_count);
-			vkEnumerateInstanceExtensionProperties(nullptr, &available_count, available.data());
+			if (vkEnumerateInstanceExtensionProperties(nullptr, &available_count, available.data()) != VK_SUCCESS) {
+				return false;
+			}
 			bool has_surface = false;
 			for (const VkExtensionProperties &extension : available) {
 				if (std::strcmp(extension.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0) {
@@ -149,6 +152,7 @@ bool VulkanContext::load_device_entry_points(std::string &r_error) {
 	LOAD_DEVICE_FN(ResetFences);
 	LOAD_DEVICE_FN(QueueSubmit);
 	LOAD_DEVICE_FN(QueueWaitIdle);
+	LOAD_DEVICE_FN(DestroyDevice);
 #undef LOAD_DEVICE_FN
 	return true;
 }
@@ -183,11 +187,8 @@ bool VulkanContext::create_helpers(std::string &r_error) {
 	return true;
 }
 
-void VulkanContext::destroy_helpers() {
+void VulkanContext::destroy_staging() {
 	if (device == VK_NULL_HANDLE) {
-		command_pool = VK_NULL_HANDLE;
-		command_buffer = VK_NULL_HANDLE;
-		copy_fence = VK_NULL_HANDLE;
 		staging_buffer = VK_NULL_HANDLE;
 		staging_memory = VK_NULL_HANDLE;
 		staging_size = 0;
@@ -202,6 +203,19 @@ void VulkanContext::destroy_helpers() {
 		staging_memory = VK_NULL_HANDLE;
 	}
 	staging_size = 0;
+}
+
+void VulkanContext::destroy_helpers() {
+	if (device == VK_NULL_HANDLE) {
+		command_pool = VK_NULL_HANDLE;
+		command_buffer = VK_NULL_HANDLE;
+		copy_fence = VK_NULL_HANDLE;
+		staging_buffer = VK_NULL_HANDLE;
+		staging_memory = VK_NULL_HANDLE;
+		staging_size = 0;
+		return;
+	}
+	destroy_staging();
 	if (copy_fence != VK_NULL_HANDLE) {
 		pfnDestroyFence(device, copy_fence, nullptr);
 		copy_fence = VK_NULL_HANDLE;
@@ -217,8 +231,8 @@ bool VulkanContext::ensure_staging(VkDeviceSize size, std::string &r_error) {
 	if (staging_buffer != VK_NULL_HANDLE && staging_size >= size) {
 		return true;
 	}
-	destroy_helpers();
-	if (!create_helpers(r_error)) {
+	destroy_staging();
+	if (command_pool == VK_NULL_HANDLE && !create_helpers(r_error)) {
 		return false;
 	}
 	VkBufferCreateInfo buffer_info = {};
@@ -285,23 +299,24 @@ bool VulkanContext::ensure_capable_device(const retro_hw_render_context_negotiat
 	// device" before the core's own factory runs, and the instance it leaves
 	// open is reused when the real device is built.
 	uint32_t gpu_count = 0;
-	pfnEnumeratePhysicalDevices(instance, &gpu_count, nullptr);
-	if (gpu_count == 0) {
+	if (pfnEnumeratePhysicalDevices(instance, &gpu_count, nullptr) != VK_SUCCESS || gpu_count == 0) {
 		r_error = "No Vulkan physical devices found.";
 		shutdown();
 		return false;
 	}
 	std::vector<VkPhysicalDevice> gpus(gpu_count);
-	pfnEnumeratePhysicalDevices(instance, &gpu_count, gpus.data());
+	if (pfnEnumeratePhysicalDevices(instance, &gpu_count, gpus.data()) != VK_SUCCESS) {
+		r_error = "Could not list Vulkan physical devices.";
+		shutdown();
+		return false;
+	}
 	for (uint32_t i = 0; i < gpu_count && selected_gpu == VK_NULL_HANDLE; i++) {
 		uint32_t family_count = 0;
 		pfnGetPhysicalDeviceQueueFamilyProperties(gpus[i], &family_count, nullptr);
 		std::vector<VkQueueFamilyProperties> families(family_count);
 		pfnGetPhysicalDeviceQueueFamilyProperties(gpus[i], &family_count, families.data());
 		for (uint32_t f = 0; f < family_count; f++) {
-			if ((families[f].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-					(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) &&
-				families[f].queueCount > 0) {
+			if ((families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) && families[f].queueCount > 0) {
 				selected_gpu = gpus[i];
 				break;
 			}
@@ -326,7 +341,7 @@ bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_inte
 	}
 	VkPhysicalDevice chosen_gpu = selected_gpu;
 	frontend_context = {};
-	// Granite dereferences the required-features pointer unconditionally.
+	// Some device factories dereference the required-features pointer unconditionally.
 	VkPhysicalDeviceFeatures no_required_features = {};
 	if (!negotiation->create_device(&frontend_context, instance, chosen_gpu, surface,
 			vkGetInstanceProcAddr, nullptr, 0, nullptr, 0, &no_required_features)) {
@@ -334,8 +349,8 @@ bool VulkanContext::ensure_device(const retro_hw_render_context_negotiation_inte
 		shutdown();
 		return false;
 	}
-	if (frontend_context.device == VK_NULL_HANDLE || frontend_context.queue == VK_NULL_HANDLE) {
-		r_error = "Core negotiation returned no device or queue.";
+	if (frontend_context.device == VK_NULL_HANDLE || frontend_context.queue == VK_NULL_HANDLE || frontend_context.gpu == VK_NULL_HANDLE) {
+		r_error = "Core negotiation returned no device, queue or GPU.";
 		shutdown();
 		return false;
 	}
@@ -471,7 +486,7 @@ bool VulkanContext::readback_frame(unsigned width, unsigned height, std::vector<
 		r_error = "Could not submit Vulkan copy commands.";
 		return false;
 	}
-	if (pfnWaitForFences(device, 1, &copy_fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+	if (pfnWaitForFences(device, 1, &copy_fence, VK_TRUE, COPY_FENCE_TIMEOUT_NS) != VK_SUCCESS) {
 		r_error = "Timed out waiting for Vulkan frame copy.";
 		return false;
 	}
@@ -493,14 +508,10 @@ bool VulkanContext::readback_frame(unsigned width, unsigned height, std::vector<
 
 void VulkanContext::shutdown() {
 	destroy_helpers();
-	if (device != VK_NULL_HANDLE && pfnDestroyInstance) {
+	if (device != VK_NULL_HANDLE && pfnDestroyDevice) {
 		// The logical device was created for us by the core on our
 		// instance; destroy it here. Instance outlives it below.
-		auto vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(
-				pfnGetDeviceProcAddr ? pfnGetDeviceProcAddr(device, "vkDestroyDevice") : nullptr);
-		if (vkDestroyDevice) {
-			vkDestroyDevice(device, nullptr);
-		}
+		pfnDestroyDevice(device, nullptr);
 		device = VK_NULL_HANDLE;
 	}
 	if (surface != VK_NULL_HANDLE && pfnDestroySurfaceKHR) {
@@ -512,6 +523,7 @@ void VulkanContext::shutdown() {
 		instance = VK_NULL_HANDLE;
 	}
 	queue = VK_NULL_HANDLE;
+	queue_family_index = 0;
 	physical_gpu = VK_NULL_HANDLE;
 	selected_gpu = VK_NULL_HANDLE;
 	frontend_context = {};
@@ -536,7 +548,6 @@ void VulkanContext::clear_entry_points() {
 	pfnDestroyInstance = nullptr;
 	pfnCreateHeadlessSurfaceEXT = nullptr;
 	pfnDestroySurfaceKHR = nullptr;
-	surface = VK_NULL_HANDLE;
 	pfnEnumeratePhysicalDevices = nullptr;
 	pfnGetPhysicalDeviceQueueFamilyProperties = nullptr;
 	pfnGetPhysicalDeviceMemoryProperties = nullptr;
@@ -562,6 +573,7 @@ void VulkanContext::clear_entry_points() {
 	pfnResetFences = nullptr;
 	pfnQueueSubmit = nullptr;
 	pfnQueueWaitIdle = nullptr;
+	pfnDestroyDevice = nullptr;
 }
 
 uint32_t VulkanContext::get_sync_index_callback(void *handle) {
@@ -605,8 +617,10 @@ void VulkanContext::unlock_queue_callback(void *handle) {
 
 void VulkanContext::set_image_callback(void *handle, const struct retro_vulkan_image *image,
 		uint32_t num_semaphores, const VkSemaphore *semaphores, uint32_t src_queue_family) {
-	(void)src_queue_family;
 	auto *context = static_cast<VulkanContext *>(handle);
+	if (context && src_queue_family != VK_QUEUE_FAMILY_IGNORED && src_queue_family != context->queue_family_index) {
+		return;
+	}
 	if (!context || !image) {
 		return;
 	}

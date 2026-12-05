@@ -11,9 +11,8 @@
 
 namespace godot {
 
-// Frontend-owned Vulkan device for libretro hardware rendering
-// (ParaLLEl-RDP). The core creates its logical device on our instance
-// through its negotiation interface; we answer the HW render interface
+// Frontend-owned Vulkan device for hardware-rendering cores. The core
+// creates its logical device on our instance through its negotiation
 // (sync indices, queue lock, set_image) and copy presented frames back
 // to CPU. Everything is optional: without a Vulkan loader all entry
 // points fail cleanly and software cores are unaffected.
@@ -34,7 +33,7 @@ public:
 	bool ensure_capable_device(const retro_hw_render_context_negotiation_interface_vulkan *negotiation, std::string &r_error);
 	bool has_device() const { return device != VK_NULL_HANDLE; }
 	// True when a headless surface was created: cores that present through a
-	// swapchain (dolphin) need one to create it, cores that present offscreen
+	// swapchain need one to create it, cores that present offscreen
 	// ignore it.
 	bool has_surface() const { return surface != VK_NULL_HANDLE; }
 	const retro_hw_render_interface_vulkan *render_interface() const { return has_device() ? &hw_interface : nullptr; }
@@ -53,7 +52,7 @@ private:
 
 	VkInstance instance = VK_NULL_HANDLE;
 	// Windowless surface (VK_EXT_headless_surface): it lets a core that
-	// presents through a swapchain (dolphin) create one, since the frontend
+	// presents through a swapchain create one, since the frontend
 	// has no window of its own for the core.
 	VkSurfaceKHR surface = VK_NULL_HANDLE;
 	PFN_vkCreateHeadlessSurfaceEXT pfnCreateHeadlessSurfaceEXT = nullptr;
@@ -92,6 +91,7 @@ private:
 	bool create_helpers(std::string &r_error);
 	bool ensure_staging(VkDeviceSize size, std::string &r_error);
 	void destroy_helpers();
+	void destroy_staging();
 	void clear_entry_points();
 
 	static uint32_t get_sync_index_callback(void *handle);
@@ -129,6 +129,7 @@ private:
 	PFN_vkResetFences pfnResetFences = nullptr;
 	PFN_vkQueueSubmit pfnQueueSubmit = nullptr;
 	PFN_vkQueueWaitIdle pfnQueueWaitIdle = nullptr;
+	PFN_vkDestroyDevice pfnDestroyDevice = nullptr;
 };
 
 } // namespace godot
