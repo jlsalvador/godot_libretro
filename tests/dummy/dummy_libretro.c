@@ -6,6 +6,7 @@
  * accepts any non-empty file, so the tests need no real ROM content. */
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,7 +120,7 @@ static bool dummy_disk_set_image_index(unsigned index) {
   /* Only an open tray takes a disk, and an index at or past the last image is
      how the interface says "take the disk out": the drive keeps that index,
      so get_image_index() reports no image, exactly as libretro defines it. */
-  if (!disk_ejected)
+  if (!disk_ejected || index > disk_count)
     return false;
   disk_index = index;
   return true;
@@ -143,8 +144,10 @@ static bool dummy_disk_replace_image_index(unsigned index,
   if (!need_fullpath_mode && (!info->data || info->size == 0))
     return false;
   disk_flags |= 1u << 2;
-  if (snprintf(disk_path, sizeof(disk_path), "%s", info->path) >= (int)sizeof(disk_path))
+  char staged_path[sizeof(disk_path)];
+  if (snprintf(staged_path, sizeof(staged_path), "%s", info->path) >= (int)sizeof(staged_path))
     return false;
+  memcpy(disk_path, staged_path, sizeof(disk_path));
   uint32_t hash = 2166136261u;
   for (const char *c = disk_path; *c; ++c) {
     hash ^= (uint8_t)*c;
@@ -201,7 +204,7 @@ static bool in_load_game;
  * thread they create, where the frontend's thread-local session is unset. */
 static bool audio_thread_mode;
 static bool audio_thread_started;
-static bool audio_thread_stop;
+static _Atomic bool audio_thread_stop;
 static pthread_t audio_thread;
 
 static void log_info(const char *message) {
@@ -455,12 +458,24 @@ static void *audio_worker(void *unused) {
 }
 
 bool retro_load_game(const struct retro_game_info *game) {
-  FILE *file = fopen(game->path, "rb");
-  if (!file)
+  if (!game)
     return false;
   char header[16] = {0};
-  const size_t header_size = fread(header, 1, sizeof(header) - 1, file);
-  fclose(file);
+  size_t header_size = 0;
+  if (need_fullpath_mode) {
+    if (!game->path)
+      return false;
+    FILE *file = fopen(game->path, "rb");
+    if (!file)
+      return false;
+    header_size = fread(header, 1, sizeof(header) - 1, file);
+    fclose(file);
+  } else {
+    if (!game->data || game->size == 0)
+      return false;
+    header_size = game->size < sizeof(header) - 1 ? game->size : sizeof(header) - 1;
+    memcpy(header, game->data, header_size);
+  }
   audio_thread_mode = header_size >= 12 && 0 == memcmp(header, "audio-thread", 12);
 
   in_load_game = true;
@@ -492,7 +507,7 @@ void retro_unload_game(void) {
   }
 }
 
-/* Dolphin-style cores keep a port disconnected until the frontend sets its
+/* Some cores keep a port disconnected until the frontend sets its
  * device; the frontend must therefore announce the default gamepad itself. */
 void retro_set_controller_port_device(unsigned port, unsigned device) {
   if (port < 4)
