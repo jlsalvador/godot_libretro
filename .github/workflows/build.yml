@@ -139,10 +139,11 @@ jobs:
       - name: Compose the artifact version
         id: version
         run: echo "version=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
-      # SKIP_VERIFY=1 also means PREBUILT: the unpacked binaries are used as
-      # they are.
+      # PREBUILT=1: the unpacked binaries are used as they are (no
+      # toolchain or scons in this job). SKIP_VERIFY=1 only drops the
+      # test-godot gate, which already ran as its own job.
       - name: Package the extension zip
-        run: make package SKIP_VERIFY=1 VERSION=${{ steps.version.outputs.version }}
+        run: make package SKIP_VERIFY=1 PREBUILT=1 VERSION=${{ steps.version.outputs.version }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package
