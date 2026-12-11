@@ -7,7 +7,7 @@ config_version=5
 [application]
 
 config/name="godot_libretro_tests"
-config/features=PackedStringArray("4.7")
+config/features=PackedStringArray("4.8")
 
 [debug]
 

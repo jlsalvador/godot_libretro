@@ -15,6 +15,10 @@ The release artifact is a single zip for Linux:
   host for its architecture. Extract it over a Godot project root and it lands
   in `addons/godot_libretro/...`.
 
+The artifacts target the Godot 4.8 extension API: `api_version=4.8` in the
+Makefile builds against `extension_api-4-8.json`, and the addon descriptor
+asks for `compatibility_minimum = "4.8"`.
+
 ## Cores
 
 The extension is core-agnostic: it loads any Libretro core binary. Prebuilt
@@ -65,9 +69,15 @@ make toolchains                     # download and verify both toolchains, once
 make extension ARCH=arm64 TARGET=template_release
 make extension-all                  # full matrix, both architectures
 make test-probe                     # drive the dummy through the raw callbacks
-make test-godot                     # headless Godot harness, needs GODOT=...
+make test-godot                     # headless harness, needs a Godot 4.8 engine
 make package                        # verify, then the dist/ zip
 ```
+
+The harness runs the engine the artifacts target, so it needs a 4.8 binary.
+`GODOT` takes any of them: one from `PATH`, a downloaded release, or a game
+project's vendored engine (`GODOT=vendor/x86_64/godot`). An engine of another
+minor version is refused before the run, with the version it reported, instead
+of failing later when the extension does not load.
 
 Both architectures cross-compile on the host, so no arm64 machine and no
 emulator is involved. `make dummy ARCH=arm64` builds the dummy core for

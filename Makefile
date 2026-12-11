@@ -37,6 +37,12 @@ ROOTDIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 # Extension variant built by the `extension` convenience target.
 TARGET ?= template_debug
 
+# The extension API both the build and the harness target. godot-cpp refuses
+# to load a build from a newer API into an older engine, so this one value
+# feeds the SConstruct argument and the version the harness checks its engine
+# against.
+GODOT_API_VERSION := 4.8
+
 # uname -m reports aarch64 on native arm64 Linux; we name it arm64 everywhere
 HOST_ARCH := $(patsubst aarch64,arm64,$(shell uname -m))
 ARCH ?= $(HOST_ARCH)
@@ -206,7 +212,7 @@ submodules: ## Initialize submodules.
 # architecture and variant; the toolchain of the target architecture is picked
 # by name, so a single line commands one build. CCACHE, when set, wraps the
 # compiler inside SConstruct.
-bootlin_compile = echo '== $(1)/$(2)'; command -v scons >/dev/null || { echo "Missing scons (see the prerequisites in the README)." >&2; exit 1; }; TOOLCHAIN='$(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))' TOOLCHAIN_TRIPLE='$(bootlin_triple_$(1))' VULKAN_INCLUDE='$(ROOTDIR)/$(BOOTLIN_VULKAN)' HOST_BLOB='$(ROOTDIR)/build/host-blob/$(1).S' scons -j$(JOBS) target=template_$(2) arch=$(1) api_version=4.7 debug_symbols=$(call ext_symbols,$(2));
+bootlin_compile = echo '== $(1)/$(2)'; command -v scons >/dev/null || { echo "Missing scons (see the prerequisites in the README)." >&2; exit 1; }; TOOLCHAIN='$(ROOTDIR)/$(BOOTLIN_ROOT)/$(bootlin_dir_$(1))' TOOLCHAIN_TRIPLE='$(bootlin_triple_$(1))' VULKAN_INCLUDE='$(ROOTDIR)/$(BOOTLIN_VULKAN)' HOST_BLOB='$(ROOTDIR)/build/host-blob/$(1).S' scons -j$(JOBS) target=template_$(2) arch=$(1) api_version=$(GODOT_API_VERSION) debug_symbols=$(call ext_symbols,$(2));
 
 # --- GDExtension: stem is <arch>/<variant>, variant debug or release.
 EXT_LIBS := $(foreach a,$(ARCHES),$(foreach v,debug release,build/godot_libretro/$(a)/$(v)/libgodot_libretro.so))
@@ -282,11 +288,20 @@ test-probe: $(HOST_PROBE) $(DUMMY) $(PROBE_ROM) ## Build the dummy and drive it 
 # The harness is a game-mode consumer: it stages the addon and writes
 # .godot/extension_list.cfg, the list the engine's startup load reads,
 # so no editor pass runs. An editor --import queues a doc regeneration
-# that 4.7 flushes at teardown, on a freed EditorHelp when the worker
+# that the editor flushes at teardown, on a freed EditorHelp when the worker
 # thread lands late; the flush timing is machine-dependent, and the
 # test never needs the editor's other output.
+# The engine is checked before the run: the extension is built against
+# GODOT_API_VERSION and an engine of another minor version refuses to load it,
+# which otherwise reads as a mysterious extension-list failure. GODOT takes any
+# binary, so a game project's vendored engine serves as well as one from PATH.
 define godot_recipe
 @test -n "$(GODOT)" || { echo "No godot binary found; set GODOT=/path/to/godot"; exit 1; }
+@api=$$("$(GODOT)" --version 2>/dev/null | cut -d. -f1,2); \
+	if [ "$$api" != "$(GODOT_API_VERSION)" ]; then \
+		echo "$(GODOT) reports Godot $${api:-no version}, not the $(GODOT_API_VERSION) this extension needs: set GODOT=/path/to/a-$(GODOT_API_VERSION)-engine" >&2; \
+		exit 1; \
+	fi
 @mkdir -p build
 @( flock 9 || exit 1; \
 	rm -f $(GODOT_PROJECT)/build/libretro/$(HOST_ARCH)/*.so; \
@@ -303,7 +318,7 @@ define godot_recipe
 	done ) 9>build/godot-project.lock
 endef
 
-test-godot: $(HOST_EXT_DEBUG) $(DUMMY) $(PROBE_ROM) ## Run the headless Godot tests (extension + dummy core).
+test-godot: $(HOST_EXT_DEBUG) $(DUMMY) $(PROBE_ROM) ## Run the headless tests (extension + dummy core) on an external Godot engine.
 	$(godot_recipe)
 
 ##@ Release
