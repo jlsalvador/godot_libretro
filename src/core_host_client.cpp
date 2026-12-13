@@ -336,6 +336,50 @@ bool CoreHostClient::send_message(uint32_t p_command, const void *p_data, uint32
 	return p_size == 0 || write_all(p_data, p_size);
 }
 
+bool CoreHostClient::read_exact(void *p_data, size_t p_size) {
+	auto *bytes = static_cast<uint8_t *>(p_data);
+	while (p_size > 0) {
+		const ssize_t got = ::read(socket_fd, bytes, p_size);
+		if (got < 0 && errno == EINTR) {
+			continue;
+		}
+		if (got <= 0) {
+			return false;
+		}
+		bytes += got;
+		p_size -= static_cast<size_t>(got);
+	}
+	return true;
+}
+
+void CoreHostClient::drop_connection(const char *p_error) {
+	if (p_error && !has_error()) {
+		set_error(p_error);
+	}
+	connected = false;
+	set_short_io_timeout();
+}
+
+bool CoreHostClient::begin_exchange(uint32_t p_command, const void *p_data, uint32_t p_size,
+		const timeval &p_timeout, Reply &r_reply) {
+	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &p_timeout, sizeof(p_timeout));
+	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &p_timeout, sizeof(p_timeout));
+	if (!send_message(p_command, p_data, p_size)) {
+		drop_connection("the core host connection is closed");
+		return false;
+	}
+	if (!read_exact(&r_reply, sizeof(r_reply))) {
+		drop_connection("the core host did not answer");
+		return false;
+	}
+	if (r_reply.size > MAX_MESSAGE_SIZE) {
+		set_error("the core host reply is too large");
+		drop_connection();
+		return false;
+	}
+	return true;
+}
+
 bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status,
 		std::vector<uint8_t> &r_body, const timeval *p_timeout) {
 	std::lock_guard<std::recursive_mutex> io_lock(socket_mutex);
@@ -350,54 +394,17 @@ bool CoreHostClient::request(uint32_t p_command, const void *p_data, uint32_t p_
 			|| p_command == CMD_SET_DISK_EJECTED || p_command == CMD_SET_DISK_INDEX
 			|| p_command == CMD_REPLACE_DISK;
 	const timeval io_timeout = p_timeout ? *p_timeout : (bulk ? timeval{ 30, 0 } : timeval{ 2, 0 });
-	setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
-	setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
-	if (!send_message(p_command, p_data, p_size)) {
-		if (!has_error()) {
-			set_error("the core host connection is closed");
-		}
-		connected = false;
-		set_short_io_timeout();
-		return false;
-	}
-	auto read_all = [&](void *data, size_t size) {
-		auto *bytes = static_cast<uint8_t *>(data);
-		while (size > 0) {
-			const ssize_t got = ::read(socket_fd, bytes, size);
-			if (got < 0 && errno == EINTR) {
-				continue;
-			}
-			if (got <= 0) {
-				return false;
-			}
-			bytes += got;
-			size -= static_cast<size_t>(got);
-		}
-		return true;
-	};
 	Reply reply = {};
-	if (!read_all(&reply, sizeof(reply))) {
-		if (!has_error()) {
-			set_error("the core host did not answer");
-		}
-		connected = false;
-		set_short_io_timeout();
-		return false;
-	}
-	if (reply.size > MAX_MESSAGE_SIZE) {
-		set_error("the core host reply is too large");
-		connected = false;
-		set_short_io_timeout();
+	if (!begin_exchange(p_command, p_data, p_size, io_timeout, reply)) {
 		return false;
 	}
 	r_body.resize(reply.size);
-	if (reply.size > 0 && !read_all(r_body.data(), r_body.size())) {
-		set_error("the core host reply was truncated");
-		connected = false;
-		set_short_io_timeout();
+	if (reply.size > 0 && !read_exact(r_body.data(), r_body.size())) {
+		drop_connection("the core host reply was truncated");
 		return false;
 	}
 	r_status = reply.status;
+	// A bulk command raised the timeout; the next request expects the short one.
 	set_short_io_timeout();
 	return true;
 }
@@ -763,9 +770,12 @@ PackedByteArray CoreHostClient::get_video_frame() {
 		return result;
 	}
 	flush_input();
-	int32_t status = 0;
-	std::vector<uint8_t> body;
-	if (!request(CMD_GET_FRAME, nullptr, 0, status, body) || status != STATUS_OK) {
+	// The frame is the hot path of every displayed image, so the reply body is
+	// read straight into the buffer this method returns: the generic request()
+	// would stage it in a std::vector and copy it once more.
+	std::lock_guard<std::recursive_mutex> io_lock(socket_mutex);
+	Reply reply = {};
+	if (!begin_exchange(CMD_GET_FRAME, nullptr, 0, timeval{ 2, 0 }, reply)) {
 		return result;
 	}
 	struct FrameHeader {
@@ -773,19 +783,37 @@ PackedByteArray CoreHostClient::get_video_frame() {
 		uint32_t width;
 		uint32_t height;
 	} header = {};
-	if (body.size() < sizeof(header)) {
+	if (reply.status != STATUS_OK) {
+		// The frame command never carries a body on failure. Anything else
+		// would leave unread bytes on the socket, so drop the connection
+		// instead of guessing.
+		if (reply.size > 0) {
+			set_error("the core host sent an unexpected frame reply");
+			drop_connection();
+		}
 		return result;
 	}
-	memcpy(&header, body.data(), sizeof(header));
-	frame_id = header.frame_id;
-	video_width = header.width;
-	video_height = header.height;
-	const size_t pixels = body.size() - sizeof(header);
+	if (reply.size < sizeof(header)) {
+		set_error("the core host sent a short frame");
+		drop_connection();
+		return result;
+	}
+	if (!read_exact(&header, sizeof(header))) {
+		drop_connection("the core host reply was truncated");
+		return result;
+	}
+	const size_t pixels = reply.size - sizeof(header);
 	if (pixels == 0) {
 		return result;
 	}
 	result.resize(static_cast<int64_t>(pixels));
-	memcpy(result.ptrw(), body.data() + sizeof(header), pixels);
+	if (!read_exact(result.ptrw(), pixels)) {
+		drop_connection("the core host reply was truncated");
+		return result;
+	}
+	frame_id = header.frame_id;
+	video_width = header.width;
+	video_height = header.height;
 	return result;
 }
 

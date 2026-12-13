@@ -133,6 +133,19 @@ protected:
 private:
 	bool spawn_host();
 	bool send_message(uint32_t p_command, const void *p_data, uint32_t p_size);
+	// One exchange with the host up to its reply header: the per-command
+	// timeouts, the send and the header read. The caller holds socket_mutex for
+	// the whole exchange, because the body is read after this returns and
+	// another request must not slip between the two halves.
+	bool begin_exchange(uint32_t p_command, const void *p_data, uint32_t p_size,
+			const timeval &p_timeout, godot_libretro_host::Reply &r_reply);
+	// Reads exactly p_size bytes, past an interrupted read.
+	bool read_exact(void *p_data, size_t p_size);
+	// Drops a connection whose stream can no longer be trusted: the socket
+	// returns to its generic timeout, and the error is the first one recorded
+	// (p_error when there is none), so a later failure of the same exchange
+	// cannot hide the real cause.
+	void drop_connection(const char *p_error = nullptr);
 	// The timeout is per command and optional: a caller that needs a shorter
 	// wait than the command's own (stopping a hung core) passes one.
 	bool request(uint32_t p_command, const void *p_data, uint32_t p_size, int32_t &r_status,

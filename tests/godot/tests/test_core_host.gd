@@ -18,6 +18,33 @@ func _fail(message: String) -> void:
 	push_error(message)
 	quit(1)
 
+## The dummy paints every pixel of a frame with one 0RGB1555 color,
+## 0x7C00 | (counter & 0x1F), and the host widens it to RGBA. A frame is
+## therefore one repeated pixel of R=255, G=0, A=255 and a blue made of five
+## bits, at the size the host announced: anything else means the reply was
+## misread, shifted or truncated on the way in.
+func _frame_problem(image: PackedByteArray, width: int, height: int) -> String:
+	var expected := width * height * 4
+	if image.size() != expected:
+		return "the frame has %d bytes, not the %d of a %dx%d RGBA image" % [
+				image.size(), expected, width, height]
+	# The pixel is four bytes, so quarters compare whole pixels of the same
+	# image: a reply read one byte off cannot make all of them equal.
+	var quarter := image.size() / 4
+	var first := image.slice(0, quarter)
+	if first != image.slice(quarter, quarter * 2) or first != image.slice(quarter * 2, quarter * 3):
+		return "the frame is not one repeated pixel"
+	var pixel := image.decode_u32(0)
+	var red := pixel & 0xFF
+	var green := (pixel >> 8) & 0xFF
+	var blue := (pixel >> 16) & 0xFF
+	var alpha := (pixel >> 24) & 0xFF
+	if red != 255 or green != 0 or alpha != 255:
+		return "the frame pixel is R %d, G %d, A %d, not the dummy's white" % [red, green, alpha]
+	var five := blue >> 3
+	if blue != ((five << 3) | (five >> 2)):
+		return "the frame blue is %d, not the dummy's five-bit counter" % blue
+	return ""
 
 func _run_test() -> void:
 	var client := CoreHostClient.new()
@@ -90,6 +117,10 @@ func _run_test() -> void:
 	for i in range(400):
 		var image: PackedByteArray = client.get_video_frame()
 		if not image.is_empty():
+			var problem := _frame_problem(image, int(client.get_video_width()), int(client.get_video_height()))
+			if not problem.is_empty():
+				_fail(problem)
+				return
 			frames += 1
 		var samples: PackedVector2Array = client.get_audio_buffer()
 		audio_frames += samples.size()
